@@ -1,0 +1,84 @@
+# SharedDiskTest · 共享游戏盘与客户机回写实验
+
+两台 Windows 客户机请求同一个导出 `F`。服务端以只读方式打开宿主机 `F:`，按 TCP 源 IP 分配各自的回写文件。第一阶段的设计见[研究阶段路线与目标](研究阶段路线与目标.md)。
+
+## 用 Visual Studio 打开
+
+双击 [SharedDiskTest.sln](SharedDiskTest.sln)，选择 **Debug | x64**，按 **Ctrl+Shift+B** 生成解决方案。本机使用 Visual Studio 2017 Community 15.9、C++17 和 Windows SDK 10.0.19041.0。
+
+| VS 项目 | 生成的程序 | 适合在哪里下断点 |
+|---|---|---|
+| Server | `mini-server.exe` | [VolumeView](src/Server/volume_view.hpp) 处理第一阶段区间读写 |
+| Client | `mini-client.exe` | [客户端分派](src/Client/dispatch.hpp) 将 Windows 的扇区号和扇区数转换为字节偏移和长度 |
+| Driver | `wnbd.sys` | [SCSI 命令分派](src/Driver/driver/io_opcode.h) 和 [向客户端交付 I/O](src/Driver/driver/wnbd_dispatch.c) |
+| IoTests | `io-test.exe` | [GoogleTest 回环测试](tests/volume_test.cpp) 通过 TCP 验证两个源 IP 各自读回的字节 |
+
+可执行文件位于 `out\x64\Debug\` 或 `out\x64\Release\`。需要复制到实验 VM 时可使用 Release 构建。驱动工程通过 MSBuild 编译 Storport miniport，与客户端共用 WNBD 0.7.0 的接口头。每个配置的 `Driver\` 子目录包含 `wnbd.sys`、`wnbd.inf` 和调试符号。
+
+IoTests 从相邻目录 `..\Dependencies\googletest-1.14.0` 读取 GoogleTest 头文件和 x64 v141 静态库。可通过 MSBuild 属性 `GoogleTestRoot` 和 `GoogleTestLibDir` 指定其他位置。Debug 和 Release 库分别匹配 `/MDd` 和 `/MD`。
+
+## 虚拟磁盘驱动
+
+Driver 项目使用 x64 WDK 内核头文件和库，默认从 Windows Kits 10 目录读取 10.0.26100.0。使用独立工具目录时，可在 `src/Driver/Driver.local.props` 的 MSBuild PropertyGroup 中指定 `KernelKitRoot`（含 Include 和 Lib 的目录）、`KernelKitVersion` 和 `LinkToolPath`（兼容该 WDK 的 x64 link.exe 所在目录）。本机沿用已有实验的 WDK 和链接器位置。
+
+驱动把块读、块写和刷新请求交给客户端，自己响应 Windows 枚举和容量查询。建盘时若请求 TRIM/UNMAP 或 SCSI 持久预留，会返回不支持。客户端的 `unmap F` 仍通过设备移除流程卸盘。生成物为未签名的开发版本，在测试 VM 加载前须准备测试签名驱动包。
+
+宿主机可运行 `out\x64\Debug\io-test.exe --gtest_filter=DriverOpcode.*` 检查驱动使用的 SCSI 命令分派。驱动安装、磁盘枚举和实际挂盘读写需要在客户机 VM 验证。
+
+## 第一阶段运行方式
+
+**宿主机。** 在管理员命令提示符（CMD）中进入项目目录，启动服务端。以下示例使用测试网卡 `192.168.234.1`、源卷 `F:` 和回写盘 `D:`。端口 `11809` 可与旧实验使用的 `10809` 并存。真实卷模式要求源卷采用 512 字节逻辑扇区，回写盘支持稀疏文件。实验期间让基础卷的内容保持稳定。
+
+```cmd
+.\out\x64\Release\mini-server.exe 192.168.234.1 11809 --source F: --writeback D:
+```
+
+每个客户机 IP 同时可挂载一次该导出。服务端在 `D:\kwrite_test\` 下按 `<客户机IP>_F` 创建文件对。虚拟盘前 1 MiB 包含合成的 MBR，因此虚拟盘偏移 1 MiB 对应源卷偏移 0。
+
+| 文件 | 格式 |
+| --- | --- |
+| `.rpd` | Windows 稀疏文件。写入位置等于虚拟盘字节偏移。 |
+| `.rpi` | 自文件开头依次存放区间，每条 16 字节，由两个小端 `uint64` 表示起点和排他终点。区间按起点递增，重叠或相邻的区间合并。空文件表示所有读取均取自基础盘。 |
+
+**两台客户机。** 在每台已安装 WNBD 驱动的 VM 上，将 Release 版 `mini-client.exe` 放到固定目录。以管理员身份打开命令提示符（CMD），进入该目录后执行下面两行。第一行注册服务并设置开机自启，第二行立即启动服务。
+
+```cmd
+sc.exe create SharedDiskTestClient binPath= "\"%CD%\mini-client.exe\" service 192.168.234.1 11809 F" start= auto
+sc.exe start SharedDiskTestClient
+```
+
+普通客户机收到 Windows 关机或重启预通知后，停止转发新的磁盘请求。如果已有一笔网络 I/O 在途，客户端先收完它的回复，再通过同一条连接发送 `FINISH_SESSION`（`0xf101`）。服务端随即删除该 IP 与源卷的两个回写文件并应答，日志记录 `reason=clean_finish writeback=deleted`。客户端随后断开本地 WNBD 映射。预通知之后到达的磁盘请求在本地按设备已断开处理。
+
+断线和手动停止服务保留回写。关机时客户端最多等在途网络交换 5 秒，超时就断开连接，服务端保留回写。如果结束通知已经发出但应答丢失，以服务端日志为准。在本次服务端运行期间，使用相同 IP 和导出名重新挂载会接回保留的视图。服务端重新启动后的恢复不在第一阶段范围内，遇到已有同名文件时会拒绝新建，保留现有文件供检查。
+
+前台调试可运行 `mini-client.exe map 192.168.234.1 11809 F`。配合另一个管理员终端执行 `mini-client.exe unmap F` 进行普通卸载。测试 Windows 关机清理请使用上面的服务模式。
+
+## 日志
+
+服务端和前台客户端把同一条日志写入控制台和 `%APPDATA%\SharedDiskTest` 下的 `mini-server.log` 或 `mini-client.log`。客户端以 Windows 服务运行时，日志写入该客户机的 `%ProgramData%\SharedDiskTest\mini-client.log`，服务错误也可在应用程序事件日志里查看。日志使用 UTF-8，启动后追加写入。
+
+每行以 `[本地时间，精确到毫秒] [模块]` 开头。服务端默认按客户机连接和正文首词汇总成功的 `READ` 和 `WRITE`。从本窗口第一笔读写开始累计约一秒，分别输出发生过的操作。读汇总区分基础盘、回写和合成盘头，写汇总区分新增、覆盖和索引合并，连接结束时会输出尚未汇总的请求。刷盘仅在失败时输出错误。
+
+将服务端进程环境变量 `SHAREDDISKTEST_LOG_IO` 设为 `1` 可查看逐请求明细，设为 `0` 可关闭 I/O 日志。客户端默认记录逐请求明细，也可用 `0` 关闭。启动、挂盘、清理和错误会即时记录。
+
+## 本机回归与调试
+
+生成后，在解决方案所在目录运行 GoogleTest。测试在临时目录生成回写文件，从内存读取基础盘数据，通过本机 TCP 连接跑实际的 NBD 读写。
+
+```cmd
+.\out\x64\Debug\io-test.exe
+```
+
+**跟一次区间合并。** 将 IoTests 设为启动项目，给 `VolumeView::write()` 设断点，在项目的调试参数里填 `--gtest_filter=VolumeTest.MergesIntervalsAndReadsMixedRanges`，按 F5。
+
+**核对日志。** `tests\smoke.ps1` 会跑 GoogleTest，并检查详细日志、I/O 汇总及启动参数校验。可以从 CMD 启动。
+
+```cmd
+powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File tests\smoke.ps1 -Configuration Debug
+```
+
+**联调两台虚拟机。** 以管理员权限启动 Visual Studio，将 Server 设为启动项目。命令参数使用上面的真实卷示例，监听地址选择两台 VM 能访问的宿主机 IPv4 地址。
+
+## 来源
+
+本目录从已有 MiniWnbd 实验整理出独立的服务端、用户态客户端和测试，可单独复制和构建。WNBD 接口头及随附许可保存在 [third_party/wnbd](third_party/wnbd)。源码沿用原实验的 [LGPL 2.1 许可](third_party/wnbd/LICENSE)。[上游 WNBD 0.7.0](https://github.com/cloudbase/wnbd/tree/20e029d04df111a1a4ef12e98130a73491dee6d4)

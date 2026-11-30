@@ -1,0 +1,11 @@
+.vs/
+out/
+samples/game-base.img
+*.vcxproj.user
+src/Driver/Driver.local.props
+/.vscode/
+
+# 驱动签名私钥及其导出包
+*.pfx
+*.p12
+*.pvk

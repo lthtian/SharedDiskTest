@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" ToolsVersion="15.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|x64">
+      <Configuration>Debug</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64">
+      <Configuration>Release</Configuration>
+      <Platform>x64</Platform>
+    </ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{C6310DA6-D43F-4B98-B3B9-287B90ED7CAA}</ProjectGuid>
+    <Keyword>Win32Proj</Keyword>
+    <WindowsTargetPlatformVersion Condition="'$(VisualStudioVersion)'=='15.0'">10.0.19041.0</WindowsTargetPlatformVersion>
+    <WindowsTargetPlatformVersion Condition="'$(VisualStudioVersion)'!='15.0'">10.0</WindowsTargetPlatformVersion>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+    <PlatformToolset>$(DefaultPlatformToolset)</PlatformToolset>
+    <UseDebugLibraries Condition="'$(Configuration)'=='Debug'">true</UseDebugLibraries>
+    <UseDebugLibraries Condition="'$(Configuration)'=='Release'">false</UseDebugLibraries>
+    <CharacterSet>Unicode</CharacterSet>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <ImportGroup Label="PropertySheets">
+    <Import Project="..\build\SharedCpp.props" />
+  </ImportGroup>
+  <PropertyGroup>
+    <TargetName>io-test</TargetName>
+    <GoogleTestRoot Condition="'$(GoogleTestRoot)'==''">$(MSBuildThisFileDirectory)..\..\Dependencies\googletest-1.14.0</GoogleTestRoot>
+    <GoogleTestLibDir Condition="'$(GoogleTestLibDir)'==''">$(GoogleTestRoot)\lib\$(Platform)-v141\$(Configuration)</GoogleTestLibDir>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <AdditionalIncludeDirectories>$(GoogleTestRoot)\googletest\include;$(LabRoot)src\Server;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <RuntimeLibrary Condition="'$(Configuration)'=='Debug'">MultiThreadedDebugDLL</RuntimeLibrary>
+      <RuntimeLibrary Condition="'$(Configuration)'=='Release'">MultiThreadedDLL</RuntimeLibrary>
+    </ClCompile>
+    <Link>
+      <AdditionalLibraryDirectories>$(GoogleTestLibDir);%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalDependencies>gtest_main.lib;gtest.lib;%(AdditionalDependencies)</AdditionalDependencies>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <ClCompile Include="io_test.cpp" />
+    <ClCompile Include="volume_test.cpp" />
+    <ClCompile Include="driver_opcode_test.cpp" />
+    <ClCompile Include="..\src\Server\nbd_server.cpp" />
+    <ClInclude Include="..\src\Client\dispatch.hpp" />
+    <ClInclude Include="..\src\Common\net.hpp" />
+    <ClInclude Include="..\src\Common\log.hpp" />
+    <ClInclude Include="..\third_party\wnbd\wnbd_ioctl.h" />
+    <None Include="smoke.ps1" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <Target Name="CheckGoogleTest" BeforeTargets="PrepareForBuild">
+    <Error Condition="!Exists('$(GoogleTestRoot)\googletest\include\gtest\gtest.h')"
+           Text="GoogleTest headers are missing. Set GoogleTestRoot to the extracted source directory." />
+    <Error Condition="!Exists('$(GoogleTestLibDir)\gtest.lib') Or !Exists('$(GoogleTestLibDir)\gtest_main.lib')"
+           Text="GoogleTest libraries are missing in $(GoogleTestLibDir). Set GoogleTestLibDir for the current configuration." />
+  </Target>
+</Project>

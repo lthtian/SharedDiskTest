@@ -1,0 +1,641 @@
+/* MiniWnbd teaching build, modified 2026-11-26: retain the disk I/O and mapping control path. */
+/*
+ * Copyright (c) 2019 SUSE LLC
+ *
+ * Licensed under LGPL-2.1 (see LICENSE)
+ */
+
+#include <ntifs.h>
+#include <limits.h>
+
+#include "common.h"
+#include "debug.h"
+#include "scsi_function.h"
+#include "userspace.h"
+#include "wnbd_dispatch.h"
+#include "wnbd_ioctl.h"
+#include "util.h"
+#include "version.h"
+#include "options.h"
+
+#define CHECK_I_LOCATION(Io, Type) (Io->Parameters.DeviceIoControl.InputBufferLength < sizeof(Type))
+#define CHECK_O_LOCATION(Io, Type) (Io->Parameters.DeviceIoControl.OutputBufferLength < sizeof(Type))
+#define MallocZero(S) ExAllocatePoolZero(NonPagedPoolNx, (S), 'DBNu')
+
+// Ensure that the WNBD limits do not exceed the ones defined by storport.h.
+static_assert(WNBD_MAX_BUSES_PER_ADAPTER <= SCSI_MAXIMUM_BUSES_PER_ADAPTER,
+    "invalid maximum number of buses");
+static_assert(WNBD_MAX_TARGETS_PER_BUS <= SCSI_MAXIMUM_TARGETS_PER_BUS,
+    "invalid number of targets per bus");
+static_assert(WNBD_MAX_LUNS_PER_TARGET <= SCSI_MAXIMUM_LUNS_PER_TARGET,
+    "invalid number of luns per target");
+
+extern RTL_BITMAP ScsiBitMapHeader = { 0 };
+ULONG AssignedScsiIds[WNBD_MAX_NUMBER_OF_DISKS / 8 / sizeof(ULONG)];
+VOID WnbdInitScsiIds()
+{
+    RtlZeroMemory(AssignedScsiIds, sizeof(AssignedScsiIds));
+    RtlInitializeBitMap(&ScsiBitMapHeader, AssignedScsiIds, WNBD_MAX_NUMBER_OF_DISKS);
+}
+
+ULONG
+GetNumberOfUsedScsiIds(_In_ PWNBD_EXTENSION DeviceExtension)
+{
+    ASSERT(DeviceExtension);
+    KIRQL Irql = { 0 };
+    ULONG UsedScsiIds = 0;
+
+    KeAcquireSpinLock(&DeviceExtension->DeviceListLock, &Irql);
+    UsedScsiIds = RtlNumberOfSetBits(&ScsiBitMapHeader);
+    KeReleaseSpinLock(&DeviceExtension->DeviceListLock, Irql);
+
+    return UsedScsiIds;
+}
+
+VOID
+WnbdSetInquiryData(_Inout_ PINQUIRYDATA InquiryData)
+{
+    ASSERT(InquiryData);
+
+    RtlZeroMemory(InquiryData, sizeof(INQUIRYDATA));
+    char ProductRevision[4] = {0};
+    RtlStringCbPrintfA(ProductRevision, sizeof(ProductRevision), "%d.%d",
+        WNBD_VERSION_MAJOR, WNBD_VERSION_MINOR);
+
+    InquiryData->DeviceType = DIRECT_ACCESS_DEVICE;
+    InquiryData->DeviceTypeQualifier = DEVICE_QUALIFIER_ACTIVE;
+    InquiryData->DeviceTypeModifier = 0;
+    InquiryData->RemovableMedia = 0;
+    // TODO: consider bumping to SPC-4 or SPC-5.
+    InquiryData->Versions = 5;
+    InquiryData->ResponseDataFormat = 2;
+    InquiryData->Wide32Bit = TRUE;
+    InquiryData->Synchronous = FALSE;
+    InquiryData->CommandQueue = 1;
+    InquiryData->AdditionalLength = INQUIRYDATABUFFERSIZE -
+        RTL_SIZEOF_THROUGH_FIELD(INQUIRYDATA, AdditionalLength);
+    InquiryData->LinkedCommands = FALSE;
+    RtlCopyMemory((PUCHAR)&InquiryData->VendorId[0], WNBD_INQUIRY_VENDOR_ID,
+        min(sizeof(InquiryData->VendorId), strlen(WNBD_INQUIRY_VENDOR_ID)));
+    RtlCopyMemory((PUCHAR)&InquiryData->ProductId[0], WNBD_INQUIRY_PRODUCT_ID,
+        min(sizeof(InquiryData->ProductId), strlen(WNBD_INQUIRY_PRODUCT_ID)));
+    RtlCopyMemory((PUCHAR)&InquiryData->ProductRevisionLevel[0],
+        ProductRevision, sizeof(ProductRevision));
+}
+
+VOID
+WnbdDeviceMonitorThread(_In_ PVOID Context)
+{
+    PWNBD_DISK_DEVICE Device = (PWNBD_DISK_DEVICE) Context;
+    ASSERT(Device);
+    ASSERT(Device->DeviceExtension);
+
+    PWNBD_EXTENSION DeviceExtension = Device->DeviceExtension;
+    PVOID WaitObjects[2];
+    WaitObjects[0] = &DeviceExtension->GlobalDeviceRemovalEvent;
+    WaitObjects[1] = &Device->DeviceRemovalEvent;
+    KeWaitForMultipleObjects(
+        2, WaitObjects, WaitAny, Executive, KernelMode,
+        FALSE, NULL, NULL);
+
+    WNBD_LOG_INFO("Cleaning up device connection: %s.",
+                  Device->Properties.InstanceName);
+
+    // Soft termination is currently handled by the userspace,
+    // which notifies the PnP stack.
+    Device->HardRemoveDevice = TRUE;
+    KeSetEvent(&Device->DeviceRemovalEvent, IO_NO_INCREMENT, FALSE);
+
+    // Ensure that the device isn't currently being accessed.
+    WNBD_LOG_INFO("Waiting for pending device requests: %s.",
+                  Device->Properties.InstanceName);
+    ExWaitForRundownProtectionRelease(&Device->RundownProtection);
+    WNBD_LOG_INFO("Finished waiting for pending device requests: %s.",
+                  Device->Properties.InstanceName);
+
+    DrainDeviceQueue(Device, FALSE, FALSE);
+    DrainDeviceQueue(Device, TRUE, FALSE);
+
+    // After acquiring the device spinlock, we should return as quickly as possible.
+    KIRQL Irql = { 0 };
+    KeEnterCriticalRegion();
+    KeAcquireSpinLock(&DeviceExtension->DeviceListLock, &Irql);
+    RemoveEntryList(&Device->ListEntry);
+    RtlClearBits(&ScsiBitMapHeader,
+                 Device->Lun +
+                 Device->Target * WNBD_MAX_LUNS_PER_TARGET +
+                 Device->Bus *
+                    WNBD_MAX_LUNS_PER_TARGET *
+                    WNBD_MAX_TARGETS_PER_BUS,
+                 1);
+    KeReleaseSpinLock(&DeviceExtension->DeviceListLock, Irql);
+
+    StorPortNotification(BusChangeDetected, DeviceExtension, Device->Bus);
+    InterlockedDecrement(&DeviceExtension->DeviceCount);
+
+    if (Device->InquiryData) {
+        ExFreePool(Device->InquiryData);
+        Device->InquiryData = NULL;
+    }
+
+    ObDereferenceObject(Device->DeviceMonitorThread);
+    ExFreePool(Device);
+
+    // Release the extension device reference count, allowing it to be
+    // unloaded.
+    ExReleaseRundownProtection(&DeviceExtension->RundownProtection);
+    KeLeaveCriticalRegion();
+}
+
+NTSTATUS
+WnbdInitializeDevice(_In_ PWNBD_DISK_DEVICE Device)
+{
+    // Internal resource initialization.
+    ASSERT(Device);
+    NTSTATUS Status = STATUS_SUCCESS;
+
+    InitializeListHead(&Device->PendingReqListHead);
+    KeInitializeSpinLock(&Device->PendingReqListLock);
+    InitializeListHead(&Device->SubmittedReqListHead);
+    KeInitializeSpinLock(&Device->SubmittedReqListLock);
+    ExInitializeRundownProtection(&Device->RundownProtection);
+    KeInitializeSemaphore(&Device->DeviceEvent, 0, 1 << 30);
+    KeInitializeEvent(&Device->DeviceRemovalEvent, NotificationEvent, FALSE);
+
+    HANDLE monitor_thread_handle;
+    Status = PsCreateSystemThread(&monitor_thread_handle, (ACCESS_MASK)0L, NULL,
+                                  NULL, NULL, WnbdDeviceMonitorThread, Device);
+    if (!NT_SUCCESS(Status)) {
+        Status = STATUS_INSUFFICIENT_RESOURCES;
+        goto Exit;
+    }
+    Status = ObReferenceObjectByHandle(
+        monitor_thread_handle, THREAD_ALL_ACCESS, NULL, KernelMode,
+        &Device->DeviceMonitorThread, NULL);
+    if (!NT_SUCCESS(Status)) {
+        Status = STATUS_INSUFFICIENT_RESOURCES;
+        goto Exit;
+    }
+
+Exit:
+    return Status;
+}
+
+_Use_decl_annotations_
+NTSTATUS
+WnbdCreateConnection(PWNBD_EXTENSION DeviceExtension,
+                     PWNBD_PROPERTIES Properties,
+                     PWNBD_CONNECTION_INFO ConnectionInfo)
+{
+    ASSERT(DeviceExtension);
+    ASSERT(Properties);
+
+    NTSTATUS Status = STATUS_SUCCESS;
+    PINQUIRYDATA InquiryData = NULL;
+    ULONG ScsiBitNumber = 0xFFFFFFFF;
+    KIRQL Irql = { 0 };
+    PWNBD_DISK_DEVICE Device = NULL;
+
+    KeEnterCriticalRegion();
+    BOOLEAN RPAcquired = ExAcquireRundownProtection(&DeviceExtension->RundownProtection);
+    KeLeaveCriticalRegion();
+
+    BOOLEAN NewMappingsAllowed = WnbdDriverOptions[OptNewMappingsAllowed].Value.Data.AsBool;
+    if (!NewMappingsAllowed) {
+        WNBD_LOG_WARN("New mappings are not currently allowed. Please check the "
+                      "'NewMappingsAllowed' option.");
+        return STATUS_SHUTDOWN_IN_PROGRESS;
+    }
+
+    if (!RPAcquired) {
+        // This shouldn't really happen while having a pending "HwProcessServiceRequest".
+        WNBD_LOG_WARN("The device extension is being removed.");
+        return STATUS_SHUTDOWN_IN_PROGRESS;
+    }
+
+    if (WnbdFindDeviceByInstanceName(
+        DeviceExtension, Properties->InstanceName, FALSE)) {
+        Status = STATUS_OBJECT_NAME_COLLISION;
+        goto Exit;
+    }
+
+    Device = (PWNBD_DISK_DEVICE)MallocZero(sizeof(WNBD_DISK_DEVICE));
+    if (!Device) {
+        Status = STATUS_INSUFFICIENT_RESOURCES;
+        goto Exit;
+    }
+
+    RtlCopyMemory(&Device->Properties, Properties, sizeof(WNBD_PROPERTIES));
+
+    Device->DeviceExtension = DeviceExtension;
+
+    InquiryData = (PINQUIRYDATA) MallocZero(sizeof(INQUIRYDATA));
+    if (NULL == InquiryData) {
+        Status = STATUS_INSUFFICIENT_RESOURCES;
+        goto Exit;
+    }
+    WnbdSetInquiryData(InquiryData);
+    Device->InquiryData = InquiryData;
+
+    KeAcquireSpinLock(&DeviceExtension->DeviceListLock, &Irql);
+    ScsiBitNumber = RtlFindClearBitsAndSet(&ScsiBitMapHeader, 1, 0);
+    KeReleaseSpinLock(&DeviceExtension->DeviceListLock, Irql);
+    if (0xFFFFFFFF == ScsiBitNumber) {
+        WNBD_LOG_ERROR("No more SCSI addesses available.");
+        Status = STATUS_TOO_MANY_ADDRESSES;
+        goto Exit;
+    }
+
+    static UINT64 ConnectionId = 1;
+
+    Device->Bus = (USHORT)(
+        ScsiBitNumber /
+        WNBD_MAX_LUNS_PER_TARGET /
+        WNBD_MAX_TARGETS_PER_BUS);
+    Device->Target = (USHORT)(
+        (ScsiBitNumber / WNBD_MAX_LUNS_PER_TARGET) %
+        WNBD_MAX_TARGETS_PER_BUS);
+    Device->Lun = ScsiBitNumber % WNBD_MAX_LUNS_PER_TARGET;
+    Device->DiskNumber = -1;
+    Device->ConnectionId = (UINT64)InterlockedIncrement64(&(LONG64)ConnectionId);
+    WNBD_LOG_INFO("New device address: bus: %d, target: %d, lun: %d, "
+                  "connection id: %llu, instance name: %s.",
+                  Device->Bus, Device->Target, Device->Lun,
+                  ConnectionInfo->ConnectionId,
+                  Device->Properties.InstanceName);
+
+    // TODO: fix the 4k sector size issue, potentially allowing even larger sector
+    // sizes.
+    if (Device->Properties.BlockSize != 512) {
+        WNBD_LOG_ERROR("Invalid block size: %d. "
+                       "Only 512 is allowed for the time being.",
+                       Device->Properties.BlockSize);
+        Status = STATUS_INVALID_PARAMETER;
+        goto Exit;
+    }
+
+    if (!Device->Properties.BlockCount ||
+        Device->Properties.BlockCount > ULLONG_MAX / Device->Properties.BlockSize)
+    {
+        WNBD_LOG_ERROR("Invalid block size or block count. "
+                       "Block size: %d. Block count: %lld.",
+                       Device->Properties.BlockSize,
+                       Device->Properties.BlockCount);
+        Status = STATUS_INVALID_PARAMETER;
+        goto Exit;
+    }
+
+    Status = WnbdInitializeDevice(Device);
+    if (!NT_SUCCESS(Status)) {
+        goto Exit;
+    }
+
+    RtlCopyMemory(&ConnectionInfo->Properties, &Device->Properties, sizeof(WNBD_PROPERTIES));
+    ConnectionInfo->BusNumber = Device->Bus;
+    ConnectionInfo->TargetId = Device->Target;
+    ConnectionInfo->Lun = Device->Lun;
+    ConnectionInfo->ConnectionId = Device->ConnectionId;
+
+    ExInterlockedInsertTailList(
+        &DeviceExtension->DeviceList, &Device->ListEntry,
+        &DeviceExtension->DeviceListLock);
+
+    InterlockedIncrement(&DeviceExtension->DeviceCount);
+    StorPortNotification(BusChangeDetected, DeviceExtension, Device->Bus);
+
+    Device->Connected = TRUE;
+    Status = STATUS_SUCCESS;
+
+    return Status;
+
+Exit:
+    if (Device && !Device->DeviceMonitorThread) {
+        ExFreePool(Device);
+
+        if (ScsiBitNumber != 0xFFFFFFFF) {
+            KeAcquireSpinLock(&DeviceExtension->DeviceListLock, &Irql);
+            RtlClearBits(&ScsiBitMapHeader, ScsiBitNumber, 1);
+            KeReleaseSpinLock(&DeviceExtension->DeviceListLock, Irql);
+        }
+
+        if (Status && RPAcquired) {
+            KeEnterCriticalRegion();
+            ExReleaseRundownProtection(&DeviceExtension->RundownProtection);
+            KeLeaveCriticalRegion();
+        }
+        if (InquiryData) {
+            ExFreePool(InquiryData);
+        }
+    }
+
+    return Status;
+}
+
+_Use_decl_annotations_
+NTSTATUS
+WnbdDeleteConnection(PWNBD_EXTENSION DeviceExtension,
+                     PCHAR InstanceName)
+{
+    ASSERT(DeviceExtension);
+    ASSERT(InstanceName);
+
+    PWNBD_DISK_DEVICE Device = WnbdFindDeviceByInstanceName(
+        DeviceExtension, InstanceName, TRUE);
+    if (!Device) {
+        WNBD_LOG_INFO("Could not find connection to delete");
+        return STATUS_OBJECT_NAME_NOT_FOUND;
+    }
+
+    WnbdDisconnectSync(Device);
+
+    ULONG UsedScsiIds = GetNumberOfUsedScsiIds(DeviceExtension);
+    WNBD_LOG_INFO("Unmapped disk. Used WNBD SCSI slots: %d.", UsedScsiIds);
+
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+NTSTATUS
+WnbdParseUserIOCTL(PWNBD_EXTENSION DeviceExtension,
+                   PIRP Irp)
+{
+    ASSERT(Irp);
+    ASSERT(DeviceExtension);
+    PIO_STACK_LOCATION IoLocation = IoGetCurrentIrpStackLocation(Irp);
+    NTSTATUS Status = STATUS_SUCCESS;
+
+    PWNBD_DISK_DEVICE Device = NULL;
+    DWORD Ioctl = IoLocation->Parameters.DeviceIoControl.IoControlCode;
+    WNBD_LOG_DEBUG("DeviceIoControl = 0x%x.", Ioctl);
+
+    if (IOCTL_MINIPORT_PROCESS_SERVICE_IRP != Ioctl) {
+        WNBD_LOG_ERROR("Unsupported IOCTL (%x)", Ioctl);
+        return STATUS_INVALID_DEVICE_REQUEST;
+    }
+
+    PWNBD_IOCTL_BASE_COMMAND Cmd = (
+        PWNBD_IOCTL_BASE_COMMAND) Irp->AssociatedIrp.SystemBuffer;
+    if (NULL == Cmd || CHECK_I_LOCATION(IoLocation, WNBD_IOCTL_BASE_COMMAND)) {
+        WNBD_LOG_ERROR("Missing IOCTL command.");
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    switch (Cmd->IoControlCode) {
+    case IOCTL_WNBD_PING:
+        WNBD_LOG_DEBUG("IOCTL_WNBD_PING");
+        Status = STATUS_SUCCESS;
+        break;
+
+    case IOCTL_WNBD_CREATE:
+        WNBD_LOG_DEBUG("IOCTL_WNBD_CREATE");
+        PWNBD_IOCTL_CREATE_COMMAND Command = (
+            PWNBD_IOCTL_CREATE_COMMAND) Irp->AssociatedIrp.SystemBuffer;
+        if (!Command ||
+            CHECK_I_LOCATION(IoLocation, WNBD_IOCTL_CREATE_COMMAND) ||
+            CHECK_O_LOCATION(IoLocation, WNBD_CONNECTION_INFO))
+        {
+            WNBD_LOG_WARN("IOCTL_WNBD_CREATE: Bad input or output buffer");
+            Status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        WNBD_PROPERTIES Props = Command->Properties;
+        Props.InstanceName[WNBD_MAX_NAME_LENGTH - 1] = '\0';
+        Props.SerialNumber[WNBD_MAX_NAME_LENGTH - 1] = '\0';
+        Props.Owner[WNBD_MAX_OWNER_LENGTH - 1] = '\0';
+        Props.NbdProperties.Hostname[WNBD_MAX_NAME_LENGTH - 1] = '\0';
+        Props.NbdProperties.ExportName[WNBD_MAX_NAME_LENGTH - 1] = '\0';
+
+        if (Props.Flags.UnmapSupported || Props.Flags.PersistResSupported) {
+            Status = STATUS_NOT_SUPPORTED;
+            break;
+        }
+
+        if (Props.Flags.UseKernelNbd) {
+            WNBD_LOG_ERROR("The kernel space NBD client implementation has "
+                           "been deprecated in favor of an userspace "
+                           "implementation. Please update libwnbd.");
+            Status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+
+        if (!strlen((char*)&Props.InstanceName)) {
+            WNBD_LOG_WARN("IOCTL_WNBD_CREATE: Invalid instance name.");
+            Status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        if (!strlen((char*)&Props.SerialNumber)) {
+            RtlCopyMemory((char*) &Props.SerialNumber, &Props.InstanceName,
+                          strlen(Props.InstanceName));
+        }
+        if (!Props.Pid) {
+            Props.Pid = IoGetRequestorProcessId(Irp);
+        }
+
+        if (!Props.BlockCount || !Props.BlockSize ||
+                Props.BlockCount > ULLONG_MAX / Props.BlockSize) {
+            WNBD_LOG_WARN(
+                "IOCTL_WNBD_CREATE: Invalid block size or block count. "
+                "Block size: %d. Block count: %lld.",
+                Props.BlockSize, Props.BlockCount);
+            Status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+
+        KeEnterCriticalRegion();
+        ExAcquireResourceSharedLite(&DeviceExtension->DeviceCreationLock, TRUE);
+        KeLeaveCriticalRegion();
+
+        ULONG UsedScsiIds = GetNumberOfUsedScsiIds(DeviceExtension);
+
+        WNBD_LOG_INFO("Mapping disk. "
+                      "Name: %s, Serial=%s, BC=%llu, BS=%lu, Pid=%d. "
+                      "Used WNBD SCSI slots: %d.",
+                      Props.InstanceName, Props.SerialNumber,
+                      Props.BlockCount, Props.BlockSize, Props.Pid,
+                      UsedScsiIds);
+
+        WNBD_CONNECTION_INFO ConnectionInfo = { 0 };
+        Status = WnbdCreateConnection(DeviceExtension, &Props, &ConnectionInfo);
+        if (!Status) {
+            PWNBD_CONNECTION_INFO OutInfo =
+                (PWNBD_CONNECTION_INFO) Irp->AssociatedIrp.SystemBuffer;
+            RtlCopyMemory(OutInfo, &ConnectionInfo, sizeof(WNBD_CONNECTION_INFO));
+            Irp->IoStatus.Information = sizeof(WNBD_CONNECTION_INFO);
+
+            WNBD_LOG_INFO("Mapped disk. Name: %s, connection id: %llu",
+                          Props.InstanceName, ConnectionInfo.ConnectionId);
+        }
+
+        KeEnterCriticalRegion();
+        ExReleaseResourceLite(&DeviceExtension->DeviceCreationLock);
+        KeLeaveCriticalRegion();
+        break;
+
+    case IOCTL_WNBD_REMOVE:
+        WNBD_LOG_DEBUG("IOCTL_WNBD_REMOVE");
+        PWNBD_IOCTL_REMOVE_COMMAND RmCmd = (
+            PWNBD_IOCTL_REMOVE_COMMAND) Irp->AssociatedIrp.SystemBuffer;
+
+        if (!RmCmd || CHECK_I_LOCATION(IoLocation, WNBD_IOCTL_REMOVE_COMMAND)) {
+            WNBD_LOG_WARN("IOCTL_WNBD_REMOVE: Bad input buffer");
+            Status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+
+        RmCmd->InstanceName[WNBD_MAX_NAME_LENGTH - 1] = '\0';
+        if (!strlen((PCHAR)RmCmd->InstanceName)) {
+            WNBD_LOG_WARN("IOCTL_WNBD_REMOVE: Invalid instance name");
+            Status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+
+        WNBD_LOG_INFO("Disconnecting disk: %s.", RmCmd->InstanceName);
+        Status = WnbdDeleteConnection(DeviceExtension, RmCmd->InstanceName);
+        break;
+    case IOCTL_WNBD_SHOW:
+        WNBD_LOG_DEBUG("WNBD_SHOW");
+        PWNBD_IOCTL_SHOW_COMMAND ShowCmd =
+            (PWNBD_IOCTL_SHOW_COMMAND) Irp->AssociatedIrp.SystemBuffer;
+
+        if (!ShowCmd || CHECK_I_LOCATION(IoLocation, WNBD_IOCTL_SHOW_COMMAND)) {
+            WNBD_LOG_WARN("WNBD_SHOW: Bad input buffer");
+            Status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+
+        ShowCmd->InstanceName[WNBD_MAX_NAME_LENGTH - 1] = '\0';
+        if (!strlen((PSTR) &ShowCmd->InstanceName)) {
+            WNBD_LOG_WARN("WNBD_SHOW: Invalid instance name");
+            Status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+
+        if (!Irp->AssociatedIrp.SystemBuffer ||
+                CHECK_O_LOCATION(IoLocation, WNBD_CONNECTION_INFO)) {
+            WNBD_LOG_ERROR("WNBD_SHOW: Bad output buffer");
+            Status = STATUS_BUFFER_OVERFLOW;
+            break;
+        }
+
+        Device = WnbdFindDeviceByInstanceName(
+            DeviceExtension, ShowCmd->InstanceName, TRUE);
+        if (!Device) {
+            Status = STATUS_OBJECT_NAME_NOT_FOUND;
+            WNBD_LOG_DEBUG("WNBD_SHOW: Connection does not exist");
+            break;
+        }
+
+        PWNBD_CONNECTION_INFO OutConnInfo = (
+            PWNBD_CONNECTION_INFO) Irp->AssociatedIrp.SystemBuffer;
+        RtlZeroMemory(OutConnInfo, sizeof(WNBD_CONNECTION_INFO));
+        RtlCopyMemory(OutConnInfo, &Device->Properties, sizeof(WNBD_PROPERTIES));
+
+        OutConnInfo->BusNumber = (USHORT)Device->Bus;
+        OutConnInfo->TargetId = (USHORT)Device->Target;
+        OutConnInfo->Lun = (USHORT)Device->Lun;
+        OutConnInfo->DiskNumber = Device->DiskNumber;
+        RtlCopyMemory(&OutConnInfo->PNPDeviceID,
+                      &Device->PNPDeviceID,
+                      sizeof(Device->PNPDeviceID));
+
+        WnbdReleaseDevice(Device);
+
+        Irp->IoStatus.Information = sizeof(WNBD_CONNECTION_INFO);
+        Status = STATUS_SUCCESS;
+        break;
+
+    case IOCTL_WNBD_FETCH_REQ:
+        // TODO: consider moving out individual command handling.
+        WNBD_LOG_DEBUG("IOCTL_WNBD_FETCH_REQ");
+        PWNBD_IOCTL_FETCH_REQ_COMMAND ReqCmd =
+            (PWNBD_IOCTL_FETCH_REQ_COMMAND) Irp->AssociatedIrp.SystemBuffer;
+        if (!ReqCmd ||
+            CHECK_I_LOCATION(IoLocation, WNBD_IOCTL_FETCH_REQ_COMMAND) ||
+            CHECK_O_LOCATION(IoLocation, WNBD_IOCTL_FETCH_REQ_COMMAND))
+        {
+            WNBD_LOG_WARN("IOCTL_WNBD_FETCH_REQ: Bad input or output buffer");
+            Status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+
+        Device = WnbdFindDeviceByConnId(
+            DeviceExtension, ReqCmd->ConnectionId, TRUE);
+        if (!Device) {
+            Status = STATUS_INVALID_HANDLE;
+            WNBD_LOG_DEBUG(
+                "IOCTL_WNBD_FETCH_REQ: Could not fetch request, invalid connection id: %d.",
+                ReqCmd->ConnectionId);
+            break;
+        }
+
+        Status = WnbdDispatchRequest(Irp, Device, ReqCmd);
+        Irp->IoStatus.Information = sizeof(WNBD_IOCTL_FETCH_REQ_COMMAND);
+        WNBD_LOG_DEBUG("Request dispatch status: %d. Request type: %d Request handle: %llx",
+                       Status, ReqCmd->Request.RequestType, ReqCmd->Request.RequestHandle);
+
+        WnbdReleaseDevice(Device);
+        break;
+
+    case IOCTL_WNBD_SEND_RSP:
+        WNBD_LOG_DEBUG("IOCTL_WNBD_SEND_RSP");
+        PWNBD_IOCTL_SEND_RSP_COMMAND RspCmd =
+            (PWNBD_IOCTL_SEND_RSP_COMMAND) Irp->AssociatedIrp.SystemBuffer;
+        if (!RspCmd || CHECK_I_LOCATION(IoLocation, WNBD_IOCTL_SEND_RSP_COMMAND)) {
+            WNBD_LOG_WARN("IOCTL_WNBD_SEND_RSP: Bad input or output buffer");
+            Status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+
+        Device = WnbdFindDeviceByConnId(DeviceExtension, RspCmd->ConnectionId, TRUE);
+        if (!Device) {
+            Status = STATUS_INVALID_HANDLE;
+            WNBD_LOG_DEBUG(
+                "IOCTL_WNBD_SEND_RSP: Could not fetch request, invalid connection id: %d.",
+                RspCmd->ConnectionId);
+            break;
+        }
+
+        Status = WnbdHandleResponse(Irp, Device, RspCmd);
+        WNBD_LOG_DEBUG("Reply handling status: 0x%x.", Status);
+
+        WnbdReleaseDevice(Device);
+        break;
+
+    case IOCTL_WNBD_VERSION:
+        WNBD_LOG_DEBUG("IOCTL_WNBD_VERSION");
+        PWNBD_IOCTL_VERSION_COMMAND VersionCmd =
+            (PWNBD_IOCTL_VERSION_COMMAND) Irp->AssociatedIrp.SystemBuffer;
+
+        if (!VersionCmd || CHECK_I_LOCATION(IoLocation, WNBD_IOCTL_VERSION_COMMAND)) {
+            WNBD_LOG_WARN("IOCTL_WNBD_VERSION: Bad input or output buffer");
+            Status = STATUS_INVALID_PARAMETER;
+            break;
+        }
+        if (!Irp->AssociatedIrp.SystemBuffer ||
+                CHECK_O_LOCATION(IoLocation, WNBD_VERSION)) {
+            WNBD_LOG_WARN("IOCTL_WNBD_VERSION: Bad output buffer");
+            Status = STATUS_BUFFER_OVERFLOW;
+            break;
+        }
+
+        PWNBD_VERSION Version = (PWNBD_VERSION) Irp->AssociatedIrp.SystemBuffer;
+        RtlZeroMemory(Version, sizeof(WNBD_VERSION));
+        Version->Major = WNBD_VERSION_MAJOR;
+        Version->Minor = WNBD_VERSION_MINOR;
+        Version->Patch = WNBD_VERSION_PATCH;
+        RtlCopyMemory(&Version->Description, WNBD_VERSION_STR,
+                      min(strlen(WNBD_VERSION_STR), WNBD_MAX_VERSION_STR_LENGTH - 1));
+
+        Irp->IoStatus.Information = sizeof(WNBD_VERSION);
+        Status = STATUS_SUCCESS;
+        break;
+
+    default:
+        WNBD_LOG_ERROR("Unsupported IOCTL command: %d", Cmd->IoControlCode);
+        Status = STATUS_INVALID_DEVICE_REQUEST;
+        break;
+    }
+
+    WNBD_LOG_DEBUG("Exit: 0x%x", Status);
+    return Status;
+}

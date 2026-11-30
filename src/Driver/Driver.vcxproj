@@ -1,0 +1,94 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Project DefaultTargets="Build" ToolsVersion="15.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
+  <ItemGroup Label="ProjectConfigurations">
+    <ProjectConfiguration Include="Debug|x64"><Configuration>Debug</Configuration><Platform>x64</Platform></ProjectConfiguration>
+    <ProjectConfiguration Include="Release|x64"><Configuration>Release</Configuration><Platform>x64</Platform></ProjectConfiguration>
+  </ItemGroup>
+  <PropertyGroup Label="Globals">
+    <ProjectGuid>{0091FAE6-479E-40CB-985E-1AC3FB633391}</ProjectGuid>
+    <WindowsTargetPlatformVersion Condition="'$(VisualStudioVersion)'=='15.0'">10.0.19041.0</WindowsTargetPlatformVersion>
+    <WindowsTargetPlatformVersion Condition="'$(VisualStudioVersion)'!='15.0'">10.0</WindowsTargetPlatformVersion>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.Default.props" />
+  <PropertyGroup Label="Configuration">
+    <ConfigurationType>Application</ConfigurationType>
+    <PlatformToolset>$(DefaultPlatformToolset)</PlatformToolset>
+  </PropertyGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.props" />
+  <Import Project="Driver.local.props" Condition="Exists('Driver.local.props')" />
+  <PropertyGroup>
+    <KernelKitRoot Condition="'$(KernelKitRoot)'==''">$(WindowsSdkDir)</KernelKitRoot>
+    <KernelKitVersion Condition="'$(KernelKitVersion)'==''">10.0.26100.0</KernelKitVersion>
+    <KernelInclude>$(KernelKitRoot)\Include\$(KernelKitVersion)</KernelInclude>
+    <OutDir>$(ProjectDir)..\..\out\$(Platform)\$(Configuration)\Driver\</OutDir>
+    <IntDir>$(ProjectDir)..\..\out\obj\$(Platform)\$(Configuration)\Driver\</IntDir>
+    <TargetName>wnbd</TargetName>
+    <TargetExt>.sys</TargetExt>
+    <LinkIncremental>false</LinkIncremental>
+    <GenerateManifest>false</GenerateManifest>
+    <CustomBuildBeforeTargets>ClCompile;ResourceCompile</CustomBuildBeforeTargets>
+  </PropertyGroup>
+  <ItemDefinitionGroup>
+    <ClCompile>
+      <AdditionalIncludeDirectories>$(KernelInclude)\km;$(KernelInclude)\km\crt;$(KernelInclude)\shared;$(KernelInclude)\um;$(ProjectDir)include;$(IntDir);$(ProjectDir)..\..\third_party\wnbd;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+      <PreprocessorDefinitions>_AMD64_;AMD64;_WIN64;_WIN32_WINNT=0x0A00;NTDDI_VERSION=0x0A000008;NTDDI_WIN10_GE=0x0A000010;POOL_ZERO_DOWN_LEVEL_SUPPORT;EVENT_CONTROL_CODE_DISABLE_PROVIDER=0;EVENT_CONTROL_CODE_ENABLE_PROVIDER=1;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+      <AdditionalOptions>/kernel /Zl %(AdditionalOptions)</AdditionalOptions>
+      <WarningLevel>Level3</WarningLevel>
+      <BasicRuntimeChecks>Default</BasicRuntimeChecks>
+      <ExceptionHandling>false</ExceptionHandling>
+      <DebugInformationFormat>ProgramDatabase</DebugInformationFormat>
+      <Optimization Condition="'$(Configuration)'=='Debug'">Disabled</Optimization>
+      <Optimization Condition="'$(Configuration)'=='Release'">MaxSpeed</Optimization>
+    </ClCompile>
+    <ResourceCompile>
+      <AdditionalIncludeDirectories>$(IntDir);$(KernelInclude)\shared;$(KernelInclude)\um;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ResourceCompile>
+    <Link>
+      <AdditionalLibraryDirectories>$(KernelKitRoot)\Lib\$(KernelKitVersion)\km\x64;%(AdditionalLibraryDirectories)</AdditionalLibraryDirectories>
+      <AdditionalDependencies>storport.lib;ntoskrnl.lib;hal.lib;wdmsec.lib;libcntpr.lib;netio.lib;bufferoverflowfastfailk.lib</AdditionalDependencies>
+      <IgnoreAllDefaultLibraries>true</IgnoreAllDefaultLibraries>
+      <EntryPointSymbol>GsDriverEntry</EntryPointSymbol>
+      <SubSystem>Native</SubSystem>
+      <AdditionalOptions>/DRIVER /RELEASE %(AdditionalOptions)</AdditionalOptions>
+      <GenerateDebugInformation>true</GenerateDebugInformation>
+    </Link>
+  </ItemDefinitionGroup>
+  <ItemGroup>
+    <CustomBuild Include="wnbdevents.xml">
+      <Command>"$(WindowsSdkDir)bin\$(WindowsTargetPlatformVersion)\x64\mc.exe" -km -z events -h "$(IntDir)." -r "$(IntDir)." "%(FullPath)"</Command>
+      <Outputs>$(IntDir)events.h;$(IntDir)events_MSG00001.bin;$(IntDir)eventsTEMP.BIN;$(IntDir)events.rc</Outputs>
+    </CustomBuild>
+    <ResourceCompile Include="driver\wnbd.rc" />
+    <None Include="driver\wnbd.inf"><CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory><Link>wnbd.inf</Link></None>
+    <ClInclude Include="..\..\third_party\wnbd\wnbd_ioctl.h" />
+    <ClInclude Include="driver\common.h" />
+    <ClCompile Include="driver\debug.c" />
+    <ClInclude Include="driver\debug.h" />
+    <ClCompile Include="driver\driver.c" />
+    <ClInclude Include="driver\driver.h" />
+    <ClInclude Include="driver\io_opcode.h" />
+    <ClCompile Include="driver\options.c" />
+    <ClInclude Include="driver\options.h" />
+    <ClCompile Include="driver\scsi_driver_extensions.c" />
+    <ClInclude Include="driver\scsi_driver_extensions.h" />
+    <ClCompile Include="driver\scsi_function.c" />
+    <ClInclude Include="driver\scsi_function.h" />
+    <ClCompile Include="driver\scsi_operation.c" />
+    <ClInclude Include="driver\scsi_operation.h" />
+    <ClCompile Include="driver\scsi_trace.c" />
+    <ClInclude Include="driver\scsi_trace.h" />
+    <ClInclude Include="driver\srb_helper.h" />
+    <ClCompile Include="driver\userspace.c" />
+    <ClInclude Include="driver\userspace.h" />
+    <ClCompile Include="driver\util.c" />
+    <ClInclude Include="driver\util.h" />
+    <ClCompile Include="driver\wnbd_dispatch.c" />
+    <ClInclude Include="driver\wnbd_dispatch.h" />
+    <ClInclude Include="include\vendor.h" />
+    <ClInclude Include="include\version.h" />
+  </ItemGroup>
+  <Import Project="$(VCTargetsPath)\Microsoft.Cpp.targets" />
+  <Target Name="CheckKernelKit" BeforeTargets="PrepareForBuild">
+    <Error Condition="!Exists('$(KernelInclude)\km\storport.h')" Text="Set KernelKitRoot and KernelKitVersion to a WDK with x64 headers and libraries (see README)." />
+  </Target>
+</Project>

@@ -1,0 +1,89 @@
+#include "nbd_server.hpp"
+#include "raw_volume.hpp"
+#include <thread>
+
+static constexpr logging::Module LOG{"Server.NBD"};
+
+static std::wstring driveName(std::wstring drive) {
+    if (drive.size() != 2 || drive[1] != L':') {
+        throw std::runtime_error("expected drive letter, e.g. F:");
+    }
+    if (drive[0] >= L'a' && drive[0] <= L'z') drive[0] -= L'a' - L'A';
+    if (drive[0] < L'A' || drive[0] > L'Z') {
+        throw std::runtime_error("invalid drive letter");
+    }
+    return drive;
+}
+
+static std::shared_ptr<Exports> openExport(const wchar_t* source, const wchar_t* writeback) {
+    const auto drive = driveName(source);
+    const auto target = driveName(writeback);
+    if (drive == target) {
+        throw std::runtime_error("writeback must be outside the exported volume");
+    }
+
+    // 两个不同的盘符也可能指向同一个卷，继续核对 Windows 卷标识。
+    wchar_t baseId[MAX_PATH], targetId[MAX_PATH];
+    if (!GetVolumeNameForVolumeMountPointW((drive + L"\\").c_str(), baseId, MAX_PATH)) {
+        throwLastWin32Error("source volume ID");
+    }
+    if (!GetVolumeNameForVolumeMountPointW((target + L"\\").c_str(), targetId, MAX_PATH)) {
+        throwLastWin32Error("writeback volume ID");
+    }
+    if (_wcsicmp(baseId, targetId) == 0) {
+        throw std::runtime_error("source and writeback refer to the same volume");
+    }
+
+    const auto directory = target + L"\\kwrite_test";
+    constexpr logging::Module exportLog{"Server.Export"};
+    exportLog >> "initialize source=" >> drive >> " writeback=" >> directory;
+    // 将打开真实卷的方式交给 Exports，由它在创建视图时取得各自的只读句柄。
+    return std::make_shared<Exports>(std::string(1, static_cast<char>(drive.front())), directory,
+        [drive] { return std::make_unique<RawVolume>(drive); });
+}
+
+int wmain(int argc, wchar_t** argv) {
+    logging::initialize(L"mini-server.log", false, true);
+    try {
+        const char* usage = "usage: mini-server <bind-ipv4> <port> --source F: --writeback D:";
+        if (argc != 7 || std::wstring_view(argv[3]) != L"--source" ||
+            std::wstring_view(argv[5]) != L"--writeback") {
+            throw std::runtime_error(usage);
+        }
+
+        Winsock runtime;
+        const std::wstring ip(argv[1]), port(argv[2]);
+        const auto address = endpoint(logging::utf8(ip).c_str(), logging::utf8(port).c_str());
+        const auto exports = openExport(argv[4], argv[6]);
+
+        Socket listener(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+        BOOL exclusive = TRUE;
+        setsockopt(listener.fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&exclusive), sizeof(exclusive));
+        if (bind(listener.fd, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0) {
+            throw std::runtime_error("bind failed");
+        }
+        if (listen(listener.fd, 8) != 0) {
+            throw std::runtime_error("listen failed");
+        }
+        LOG >> "ready: listen=" >> ip >> ':' >> port >> " export=" >> exports->name() >> " bytes=" >> exports->size();
+        for (;;) {
+            sockaddr_in remote{};
+            int length = sizeof(remote);
+            Socket client(accept(listener.fd, reinterpret_cast<sockaddr*>(&remote), &length));
+            if (!exports->tryReserveConnection()) continue;
+
+            try {
+                std::thread([exports, remote, client = std::move(client)]() mutable {
+                    serveNbd(std::move(client), *exports, remote);
+                    exports->releaseConnection();
+                }).detach();
+            } catch (...) {
+                exports->releaseConnection();
+                throw;
+            }
+        }
+    } catch (const std::exception& e) {
+        LOG.error() >> e.what();
+        return 1;
+    }
+}

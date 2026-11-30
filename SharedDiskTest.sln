@@ -1,0 +1,45 @@
+Microsoft Visual Studio Solution File, Format Version 12.00
+# Visual Studio 15
+VisualStudioVersion = 15.0.28307.0
+MinimumVisualStudioVersion = 10.0.40219.1
+Project("{BC8A1FFA-BEE3-4634-8014-F334798102B3}") = "Server", "src\Server\Server.vcxproj", "{627CEEA3-6E04-46F3-A19E-6000E0536D21}"
+EndProject
+Project("{BC8A1FFA-BEE3-4634-8014-F334798102B3}") = "Client", "src\Client\Client.vcxproj", "{2B0A33BA-19F2-4E07-A9DF-A75B0065B9B1}"
+EndProject
+Project("{BC8A1FFA-BEE3-4634-8014-F334798102B3}") = "IoTests", "tests\IoTests.vcxproj", "{C6310DA6-D43F-4B98-B3B9-287B90ED7CAA}"
+EndProject
+Project("{BC8A1FFA-BEE3-4634-8014-F334798102B3}") = "Driver", "src\Driver\Driver.vcxproj", "{0091FAE6-479E-40CB-985E-1AC3FB633391}"
+EndProject
+Project("{2150E333-8FDC-42A3-9474-1A3956D46DE8}") = "Docs", "Docs", "{C19BBEA0-0DF1-4D05-86D3-8B34EB5C2C19}"
+	ProjectSection(SolutionItems) = preProject
+		README.md = README.md
+		docs\StudyPlan.md = docs\StudyPlan.md
+	EndProjectSection
+EndProject
+Global
+	GlobalSection(SolutionConfigurationPlatforms) = preSolution
+		Debug|x64 = Debug|x64
+		Release|x64 = Release|x64
+	EndGlobalSection
+	GlobalSection(ProjectConfigurationPlatforms) = postSolution
+		{0091FAE6-479E-40CB-985E-1AC3FB633391}.Debug|x64.ActiveCfg = Debug|x64
+		{0091FAE6-479E-40CB-985E-1AC3FB633391}.Debug|x64.Build.0 = Debug|x64
+		{0091FAE6-479E-40CB-985E-1AC3FB633391}.Release|x64.ActiveCfg = Release|x64
+		{0091FAE6-479E-40CB-985E-1AC3FB633391}.Release|x64.Build.0 = Release|x64
+		{627CEEA3-6E04-46F3-A19E-6000E0536D21}.Debug|x64.ActiveCfg = Debug|x64
+		{627CEEA3-6E04-46F3-A19E-6000E0536D21}.Debug|x64.Build.0 = Debug|x64
+		{627CEEA3-6E04-46F3-A19E-6000E0536D21}.Release|x64.ActiveCfg = Release|x64
+		{627CEEA3-6E04-46F3-A19E-6000E0536D21}.Release|x64.Build.0 = Release|x64
+		{2B0A33BA-19F2-4E07-A9DF-A75B0065B9B1}.Debug|x64.ActiveCfg = Debug|x64
+		{2B0A33BA-19F2-4E07-A9DF-A75B0065B9B1}.Debug|x64.Build.0 = Debug|x64
+		{2B0A33BA-19F2-4E07-A9DF-A75B0065B9B1}.Release|x64.ActiveCfg = Release|x64
+		{2B0A33BA-19F2-4E07-A9DF-A75B0065B9B1}.Release|x64.Build.0 = Release|x64
+		{C6310DA6-D43F-4B98-B3B9-287B90ED7CAA}.Debug|x64.ActiveCfg = Debug|x64
+		{C6310DA6-D43F-4B98-B3B9-287B90ED7CAA}.Debug|x64.Build.0 = Debug|x64
+		{C6310DA6-D43F-4B98-B3B9-287B90ED7CAA}.Release|x64.ActiveCfg = Release|x64
+		{C6310DA6-D43F-4B98-B3B9-287B90ED7CAA}.Release|x64.Build.0 = Release|x64
+	EndGlobalSection
+	GlobalSection(SolutionProperties) = preSolution
+		HideSolutionNode = FALSE
+	EndGlobalSection
+EndGlobal
