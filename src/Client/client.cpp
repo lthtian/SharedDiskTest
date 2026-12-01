@@ -1,5 +1,8 @@
 #include "mapping.hpp"
 #include "dispatch.hpp"
+#include <charconv>
+#include <limits>
+#include <string_view>
 #include <setupapi.h>
 #include <cfgmgr32.h>
 #include <winioctl.h>
@@ -185,7 +188,7 @@ void runMapping(MappingSession& session, const std::string& name, HANDLE ready) 
             if (fetch.Request.RequestType != WnbdReqTypeFlush)
                 LOG.trace() >> "driver request disk=" >> name >> " type=" >> static_cast<unsigned>(fetch.Request.RequestType)
                             >> " handle=" >> fetch.Request.RequestHandle;
-            // 等服务端回复后，用原请求句柄向驱动回报结果。读成功时还要交回数据。
+            // 用原请求句柄向驱动回报本地或远端 I/O 的结果，读成功时还要交回数据。
             send.DataBufferSize = session.forward(fetch.Request, data.data(), data.size(), send.Response);
             if (send.Response.Status.ASC == 0x3a && session.shuttingDown()) {
                 LOG.trace() >> "request rejected during shutdown disk=" >> name >> " handle=" >> fetch.Request.RequestHandle;
@@ -217,28 +220,42 @@ void runMapping(MappingSession& session, const std::string& name, HANDLE ready) 
     }
 }
 
+static uint64_t parseLocalWritebackBytes(std::string_view value) {
+    constexpr uint64_t bytesPerMiB = 1024 * 1024;
+    uint64_t mib = 0;
+    const char* end = value.data() + value.size();
+    const auto parsed = std::from_chars(value.data(), end, mib);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || mib > std::numeric_limits<uint64_t>::max() / bytesPerMiB) {
+        throw std::runtime_error("invalid --local-writeback-mib: expected a nonnegative decimal MiB count that fits in bytes");
+    }
+    return mib * bytesPerMiB;
+}
+
 int main(int argc, char** argv) {
-    const bool service = argc == 5 && std::strcmp(argv[1], "service") == 0;
-    if (!service) logging::initialize(L"mini-client.log");
+    const std::string_view command = argc > 1 ? argv[1] : "";
+    const bool service = command == "service";
+    initializeClientLog(service);
     try {
-        if (argc == 3 && std::string(argv[1]) == "unmap") {
+        if (argc == 3 && command == "unmap") {
             auto name = instance(argv[2]);
             unmap(name);
             return 0;
         }
-        if (service)
-            return runService(argv[2], argv[3], argv[4]);
-
-        if (argc != 5 || std::string(argv[1]) != "map") {
+        const bool withLimit = argc == 7 && std::string_view(argv[5]) == "--local-writeback-mib";
+        if ((command != "map" && !service) || (argc != 5 && !withLimit)) {
             throw std::runtime_error(
-                "usage: mini-client map|service <ipv4> <port> <export>   OR   mini-client unmap <export>");
+                "usage: mini-client map|service <ipv4> <port> <export> [--local-writeback-mib N]   OR   mini-client unmap <export>");
         }
+        const uint64_t localWritebackBytes = withLimit ? parseLocalWritebackBytes(argv[6]) : 0;
+        if (service) return runService(argv[2], argv[3], argv[4], localWritebackBytes);
+
         auto name = instance(argv[4]);
         Winsock runtime;
-        LOG >> "connecting server=" >> argv[2] >> ':' >> argv[3] >> " export=" >> argv[4];
+        LOG >> "connecting server=" >> argv[2] >> ':' >> argv[3] >> " export=" >> argv[4]
+            >> " local_writeback_limit_bytes=" >> localWritebackBytes;
         RemoteDisk remote(endpoint(argv[2], argv[3]), argv[4]);
         LOG >> "connected export=" >> argv[4] >> " bytes=" >> remote.size();
-        MappingSession session(remote);
+        MappingSession session(remote, nullptr, localWritebackBytes);
         runMapping(session, name);
         remote.request(nbd::disconnect, 0, nullptr, 0);
         LOG >> "disconnected export=" >> argv[4];

@@ -1,4 +1,4 @@
-# Run the GoogleTest loopback cases and check both server logging modes.
+# Run the GoogleTest loopback cases and check server and client writeback logs.
 param(
     [ValidateSet('Debug', 'Release')][string]$Configuration = 'Debug',
     [string]$BinaryDirectory
@@ -44,6 +44,18 @@ try {
     }
     Write-Output 'PASS: detailed I/O, rollback and cleanup logs match console output'
 
+    $clientIo = $recorded -match '\[Client\.LocalWriteback\] '
+    foreach ($pattern in 'enabled limit_bytes=1024 flush_target=remote local_on_flush=retain',
+        'WRITE .* lba=2050 sectors=1 local_bytes=512 remote_bytes=0 result=OK used_bytes=512',
+        'WRITE .* lba=2048 sectors=5 local_bytes=1024 remote_bytes=1536 result=OK used_bytes=1024 groups=1',
+        'READ .* lba=2048 sectors=2 local_bytes=512 remote_bytes=512 result=OK',
+        'READ .* lba=2048 sectors=2 local_bytes=0 remote_bytes=1024 result=OK',
+        'WRITE .* lba=2048 sectors=2 result=error code=22 fua=1',
+        'WRITE .* result=error code=5') {
+        if (!($clientIo -match $pattern)) { throw "Missing local writeback log: $pattern" }
+    }
+    Write-Output 'PASS: client logs identify local and remote bytes, rejected FUA and failed writes'
+
     [IO.File]::Delete($logFile)
     $env:SHAREDDISKTEST_LOG_IO = $null
     Invoke-IoTests 'VolumeTest.MergesIntervalsAndReadsMixedRanges:VolumeTest.ClientsHaveIndependentViews:VolumeTest.IndexFailureIsRolledBack'
@@ -65,6 +77,15 @@ try {
         throw 'Missing second client summary or immediate error'
     }
     Write-Output 'PASS: summary counts, per-client I/O and immediate errors'
+
+    [IO.File]::Delete($logFile)
+    $env:SHAREDDISKTEST_LOG_IO = '0'
+    Invoke-IoTests 'VolumeTest.RejectsFuaBeforeUpdatingLocalOrRemoteSectors'
+    $clientIo = @(Get-Content -LiteralPath $logFile -Encoding UTF8) -match '\[Client\.LocalWriteback\] '
+    if (($clientIo -match 'result=OK') -or !($clientIo -match 'WRITE .*result=error code=22 fua=1')) {
+        throw 'Expected only failures among local writeback I/O logs with tracing disabled'
+    }
+    Write-Output 'PASS: client I/O trace can be disabled while retaining writeback errors'
 
     $server = Start-Process -FilePath (Join-Path $bin 'mini-server.exe') -ArgumentList '127.0.0.1 11809 --source F: --writeback D: --volume-file invalid.img' -WindowStyle Hidden -PassThru -Wait -RedirectStandardOutput $stdout -RedirectStandardError $stderr
     try {

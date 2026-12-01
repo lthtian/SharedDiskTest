@@ -53,6 +53,18 @@ sc.exe start SharedDiskTestClient
 
 前台调试可运行 `mini-client.exe map 192.168.234.1 11809 F`。配合另一个管理员终端执行 `mini-client.exe unmap F` 进行普通卸载。测试 Windows 关机清理请使用上面的服务模式。
 
+## 第三阶段普通客户机本地回写
+
+在客户机的挂盘命令末尾加上 `--local-writeback-mib N` 即可启用。服务模式也接受相同参数，写在服务的 `binPath` 中。省略参数或填 `0` 会沿用第一阶段的服务端回写。
+
+```cmd
+mini-client.exe map 192.168.234.1 11809 F --local-writeback-mib 64
+```
+
+示例中的 64 MiB 按不同扇区的有效数据计量，索引开销另计。每次挂盘按需分配内存，已有扇区可反复覆盖。额度用尽后，新增扇区写入服务端该客户机的私有回写。读取时先取本地修改，剩余区间由服务端补齐。
+
+磁盘级 `FLUSH` 只刷新服务端已收到的写入，本地修改保留到当前映射结束。服务模式下正常关机或重启会通过 `FINISH_SESSION` 清理服务端回写。要在 VM 验证显式 FUA（强制持久化写入）的拒绝行为，需要加载本版本的已签名驱动。旧版本会在交付写请求前清除 FUA 标志。
+
 ## 日志
 
 服务端和前台客户端把同一条日志写入控制台和 `%APPDATA%\SharedDiskTest` 下的 `mini-server.log` 或 `mini-client.log`。客户端以 Windows 服务运行时，日志写入该客户机的 `%ProgramData%\SharedDiskTest\mini-client.log`，服务错误也可在应用程序事件日志里查看。日志使用 UTF-8，启动后追加写入。
@@ -60,6 +72,14 @@ sc.exe start SharedDiskTestClient
 每行以 `[本地时间，精确到毫秒] [模块]` 开头。服务端默认按客户机连接和正文首词汇总成功的 `READ` 和 `WRITE`。从本窗口第一笔读写开始累计约一秒，分别输出发生过的操作。读汇总区分基础盘、回写和合成盘头，写汇总区分新增、覆盖和索引合并，连接结束时会输出尚未汇总的请求。刷盘仅在失败时输出错误。
 
 将服务端进程环境变量 `SHAREDDISKTEST_LOG_IO` 设为 `1` 可查看逐请求明细，设为 `0` 可关闭 I/O 日志。客户端默认记录逐请求明细，也可用 `0` 关闭。启动、挂盘、清理和错误会即时记录。
+
+在客户机的 `mini-client.log` 中搜索 `[Client.LocalWriteback]` 可查看本地回写。启用时记录容量上限，后续每笔成功的读写列出本地和远端各自处理的字节数。成功写入还报告本次挂盘已用的有效数据额度和已建立的分组数。
+
+```text
+[Client.LocalWriteback] WRITE handle=42 lba=2048 sectors=5 local_bytes=1024 remote_bytes=1536 result=OK used_bytes=1024 groups=1
+```
+
+这笔写从 LBA 2048 开始，2 个扇区保存在本地，另 3 个写到服务端。纯本地写可通过 `WRITE` 和 `remote_bytes=0` 定位。失败的请求记录错误码或异常详情。
 
 ## 本机回归与调试
 

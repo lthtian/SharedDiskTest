@@ -14,4 +14,5 @@ void unmap(const std::string& name, DWORD expectedPid = 0, Removal mode = Remova
 
 class MappingSession;
 void runMapping(MappingSession& session, const std::string& name, HANDLE ready = nullptr);
-int runService(const char* host, const char* port, const char* exportName);
+void initializeClientLog(bool service);
+int runService(const char* host, const char* port, const char* exportName, uint64_t localWritebackBytes);

@@ -9,6 +9,7 @@ SERVICE_STATUS_HANDLE registration;
 HANDLE stopEvent, shutdownEvent;
 sockaddr_in serverAddress{};
 std::string exportName;
+uint64_t localWritebackBytes{}; // 当前挂盘会话的本地回写容量上限，单位为字节。
 
 void report(DWORD state, DWORD error = NO_ERROR) {
     SERVICE_STATUS status{};
@@ -43,7 +44,7 @@ void logFailure(const char* message) {
 
 void serveMapping() {
     RemoteDisk remote(serverAddress, exportName);
-    MappingSession session(remote, shutdownEvent);
+    MappingSession session(remote, shutdownEvent, localWritebackBytes);
     LOG >> "connected export=" >> exportName >> " bytes=" >> remote.size();
     const auto name = instance(exportName);
 
@@ -147,13 +148,19 @@ void WINAPI serviceMain(DWORD, wchar_t**) {
 }
 }
 
-int runService(const char* host, const char* port, const char* name) {
-    if (!logging::initialize(L"mini-client.log", true)) logFailure("cannot initialize SharedDiskTest service log file");
+void initializeClientLog(bool service) {
+    if (!logging::initialize(L"mini-client.log", service) && service)
+        logFailure("cannot initialize SharedDiskTest service log file");
+}
+
+int runService(const char* host, const char* port, const char* name, uint64_t writebackBytes) {
     Winsock init;
     serverAddress = endpoint(host, port);
     exportName = name;
+    localWritebackBytes = writebackBytes;
     instance(exportName);
-    LOG >> "starting service server=" >> host >> ':' >> port >> " export=" >> name;
+    LOG >> "starting service server=" >> host >> ':' >> port >> " export=" >> name
+        >> " local_writeback_limit_bytes=" >> localWritebackBytes;
     SERVICE_TABLE_ENTRYW table[] = {{const_cast<wchar_t*>(serviceName), serviceMain}, {nullptr, nullptr}};
     if (!StartServiceCtrlDispatcherW(table)) {
         throwLastWin32Error("start via the Windows service manager");

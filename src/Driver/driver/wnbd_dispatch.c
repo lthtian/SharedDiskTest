@@ -167,8 +167,8 @@ NTSTATUS WnbdDispatchRequest(
                 Element->StartingLbn / DevProps->BlockSize;
             Request->Cmd.Write.BlockCount =
                 Element->DataLength / DevProps->BlockSize;
-            Request->Cmd.Write.ForceUnitAccess =
-                Element->FUA && DevProps->Flags.FUASupported;
+            // Userspace must either honor or reject an explicit FUA write, even if FUA was not advertised.
+            Request->Cmd.Write.ForceUnitAccess = Element->FUA;
             break;
         case WnbdReqTypeFlush:
             Request->Cmd.Flush.BlockAddress =
