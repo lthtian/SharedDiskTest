@@ -36,7 +36,12 @@
   <ItemGroup>
     <ClCompile Include="server.cpp" />
     <ClCompile Include="nbd_server.cpp" />
+    <ClCompile Include="network_port.cpp" />
+    <ClCompile Include="disk_port.cpp" />
     <ClInclude Include="nbd_server.hpp" />
+    <ClInclude Include="nbd_queue.hpp" />
+    <ClInclude Include="network_port.hpp" />
+    <ClInclude Include="disk_port.hpp" />
     <ClInclude Include="disk_io.hpp" />
     <ClInclude Include="exports.hpp" />
     <ClInclude Include="volume_view.hpp" />

@@ -1,8 +1,9 @@
 #include "nbd_server.hpp"
 #include "dispatch.hpp"
 #include <gtest/gtest.h>
+#include <chrono>
+#include <condition_variable>
 #include <filesystem>
-#include <thread>
 
 namespace {
 
@@ -11,6 +12,43 @@ constexpr uint32_t sector = 512;
 constexpr uint32_t baseSize = 8704;
 constexpr char firstIp[] = "127.0.0.1";
 constexpr char secondIp[] = "127.0.0.2";
+
+// 只阻塞源卷的第一个扇区。测试在 A1 仍在读盘时检查其他请求是否已经完成。
+class ReadGate {
+public:
+    void hold() {
+        std::lock_guard<std::mutex> lock(mutex);
+        held = true;
+    }
+
+    void onRead(uint64_t offset) {
+        if (offset != 0) return;
+        std::unique_lock<std::mutex> lock(mutex);
+        if (!held) return;
+        entered = true;
+        changed.notify_all();
+        if (!changed.wait_for(lock, std::chrono::seconds(10), [&] { return !held; })) {
+            throw std::runtime_error("test did not release the first disk read");
+        }
+    }
+
+    bool waitForRead() {
+        std::unique_lock<std::mutex> lock(mutex);
+        return changed.wait_for(lock, std::chrono::seconds(3), [&] { return entered; });
+    }
+
+    void release() {
+        std::lock_guard<std::mutex> lock(mutex);
+        held = false;
+        changed.notify_all();
+    }
+
+private:
+    std::mutex mutex;                 // 保护等待条件。
+    std::condition_variable changed;  // 通知测试线程与读盘线程。
+    bool held = false;                // 是否暂缓第一个扇区的读取。
+    bool entered = false;             // 是否已有读请求进入等待。
+};
 
 Bytes patternedBase() {
     Bytes base(baseSize);
@@ -21,10 +59,11 @@ Bytes patternedBase() {
 
 class MemorySource final : public VolumeSource {
 public:
-    explicit MemorySource(const Bytes& base) : bytes(base) {}
+    MemorySource(const Bytes& base, ReadGate& gate) : bytes(base), readGate(gate) {}
     uint64_t length() const override { return bytes.size(); }
 
     void read(uint64_t offset, uint8_t* output, uint32_t length) override {
+        readGate.onRead(offset);
         if (offset > bytes.size() || length > bytes.size() - offset) {
             throw std::runtime_error("read outside test base");
         }
@@ -32,8 +71,44 @@ public:
     }
 
 private:
-    const Bytes& bytes;
+    const Bytes& bytes;  // 测试源卷的初始内容。
+    ReadGate& readGate;  // 可控的读盘完成时机。
 };
+
+class FileSource final : public VolumeSource {
+public:
+    explicit FileSource(const std::filesystem::path& path)
+        : file(CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                           FILE_FLAG_OVERLAPPED, nullptr)) {
+        if (file.value == INVALID_HANDLE_VALUE) throwLastWin32Error("open overlapped test base");
+    }
+
+    uint64_t length() const override { return baseSize; }
+    HANDLE overlappedHandle() const override { return file.value; }
+
+private:
+    Handle file;  // 测试目录中的普通文件，用于执行真正的重叠读取。
+};
+
+Bytes requestHeader(uint16_t operation, uint64_t cookie, uint64_t offset, uint32_t length) {
+    Bytes bytes;
+    put(bytes, nbd::requestMagic, 4);
+    put(bytes, 0, 2);
+    put(bytes, operation, 2);
+    put(bytes, cookie, 8);
+    put(bytes, offset, 8);
+    put(bytes, length, 4);
+    return bytes;
+}
+
+uint64_t readSuccessCookie(const Socket& socket) {
+    uint8_t header[16];
+    socket.read(header, sizeof(header));
+    if (number(header, 4) != nbd::replyMagic || number(header + 4, 4) != 0) {
+        throw std::runtime_error("expected successful NBD reply");
+    }
+    return number(header + 8, 8);
+}
 
 Bytes readDisk(RemoteDisk& disk, uint64_t offset, uint32_t length) {
     Bytes data(length);
@@ -96,8 +171,10 @@ class VolumeTest : public testing::Test {
 protected:
     static void SetUpTestSuite() {
         wchar_t logs[2]{};
-        if (GetEnvironmentVariableW(L"SHAREDDISKTEST_TEST_LOGS", logs, 2) == 1 && logs[0] == L'1')
-            ASSERT_TRUE(logging::initialize(L"mini-server.log", false, true));
+        if (GetEnvironmentVariableW(L"SHAREDDISKTEST_TEST_LOGS", logs, 2) == 1 && logs[0] == L'1') {
+            static const bool initialized = logging::initialize(L"mini-server.log", false, true);
+            ASSERT_TRUE(initialized);
+        }
     }
 
     void SetUp() override {
@@ -107,27 +184,28 @@ protected:
         const auto path = std::filesystem::temp_directory_path() / name;
         ASSERT_TRUE(std::filesystem::create_directory(path));
         directory = path;
-        exports = std::make_unique<Exports>("F", directory.wstring(),
-            [this] { return std::make_unique<MemorySource>(baseBytes); });
+        auto exports = std::make_shared<Exports>("F", directory.wstring(), prepareSource(directory));
 
+        Socket listener(WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, nullptr, 0, WSA_FLAG_OVERLAPPED));
         address = endpoint(firstIp, "1");
         address.sin_port = 0;
         int length = sizeof(address);
         ASSERT_EQ(bind(listener.fd, reinterpret_cast<sockaddr*>(&address), length), 0);
         ASSERT_EQ(getsockname(listener.fd, reinterpret_cast<sockaddr*>(&address), &length), 0);
         ASSERT_EQ(listen(listener.fd, 2), 0);
+        server = std::make_unique<NbdServer>(std::move(listener), std::move(exports));
     }
 
     void TearDown() override {
-        for (auto& worker : workers)
-            if (worker.joinable()) worker.join();
-        exports.reset();
+        readGate.release();
+        server.reset();
         if (directory.empty()) return;
 
         for (const char* ip : {firstIp, secondIp}) {
             std::filesystem::remove(writeback(ip, ".rpi"));
             std::filesystem::remove(writeback(ip, ".rpd"));
         }
+        std::filesystem::remove(directory / L"base.bin");
         EXPECT_TRUE(std::filesystem::remove(directory));
     }
 
@@ -135,43 +213,105 @@ protected:
         return directory / (std::string(ip) + "_F" + extension);
     }
 
-    RemoteDisk connectFrom(const char* ip = firstIp, const char* name = "F") {
+    Socket connectSocket(const char* ip = firstIp) {
         Socket client(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
         auto local = endpoint(ip, "1");
         local.sin_port = 0;
         if (bind(client.fd, reinterpret_cast<const sockaddr*>(&local), sizeof(local)) != 0) {
-            throw std::runtime_error("bind test client");
+            throwWin32Error(WSAGetLastError(), "bind test client");
         }
         if (connect(client.fd, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0) {
-            throw std::runtime_error("connect test client");
+            throwWin32Error(WSAGetLastError(), "connect test client");
         }
         configureStream(client);
 
-        DWORD timeout = 3000;
-        if (setsockopt(client.fd, SOL_SOCKET, SO_RCVTIMEO,
-                       reinterpret_cast<const char*>(&timeout), sizeof(timeout)) != 0) {
-            throw std::runtime_error("set test client timeout");
+        const DWORD timeout = 3000;
+        for (int option : {SO_RCVTIMEO, SO_SNDTIMEO}) {
+            if (setsockopt(client.fd, SOL_SOCKET, option,
+                           reinterpret_cast<const char*>(&timeout), sizeof(timeout)) != 0) {
+                throwWin32Error(WSAGetLastError(), "set test client timeout");
+            }
         }
-        sockaddr_in remote{};
-        int length = sizeof(remote);
-        Socket accepted(accept(listener.fd, reinterpret_cast<sockaddr*>(&remote), &length));
-        workers.emplace_back(serveNbd, std::move(accepted), std::ref(*exports), remote);
-        return RemoteDisk(std::move(client), name);
+        return client;
     }
 
-    void waitForLastConnection() { workers.back().join(); }
+    RemoteDisk connectFrom(const char* ip = firstIp, const char* name = "F") {
+        return RemoteDisk(connectSocket(ip), name);
+    }
+
+    // 前一条连接的 EOF 完成包可能仍在队列里。等待服务端真正释放同一视图的占用。
+    RemoteDisk reconnectFrom() {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        for (;;) {
+            try {
+                return connectFrom();
+            } catch (const std::runtime_error&) {
+                if (std::chrono::steady_clock::now() >= deadline) throw;
+            }
+        }
+    }
+
+    Socket connectPipeline() {
+        auto client = connectSocket();
+        uint8_t hello[18];
+        client.read(hello, sizeof(hello));
+        if (number(hello, 8) != nbd::magic || number(hello + 8, 8) != nbd::optionMagic ||
+            (number(hello + 16, 2) & 3) != 3) {
+            throw std::runtime_error("unexpected NBD handshake");
+        }
+        Bytes option;
+        put(option, 3, 4); // FIXED_NEWSTYLE | NO_ZEROES
+        put(option, nbd::optionMagic, 8);
+        put(option, nbd::exportName, 4);
+        put(option, 1, 4);
+        option.push_back('F');
+        sendBytes(client, option);
+        uint8_t info[10];
+        client.read(info, sizeof(info));
+        if (number(info, 8) != prefix + baseSize) throw std::runtime_error("unexpected NBD volume");
+        return client;
+    }
 
     const Bytes& baseContents() const { return baseBytes; }
+    ReadGate& gate() { return readGate; }
 
 private:
+    virtual std::function<std::unique_ptr<VolumeSource>()> prepareSource(const std::filesystem::path&) {
+        return [this] { return std::make_unique<MemorySource>(baseBytes, readGate); };
+    }
+
     Winsock winsock;
-    Socket listener{socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)};
     sockaddr_in address{};
     const Bytes baseBytes = patternedBase();
-    std::unique_ptr<Exports> exports;
-    std::vector<std::thread> workers;
+    ReadGate readGate;
+    std::unique_ptr<NbdServer> server;
     std::filesystem::path directory;
 };
+
+class FileVolumeTest : public VolumeTest {
+private:
+    std::function<std::unique_ptr<VolumeSource>()> prepareSource(const std::filesystem::path& targetDirectory) override {
+        const auto path = targetDirectory / L"base.bin";
+        Handle file{CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr)};
+        if (file.value == INVALID_HANDLE_VALUE) throwLastWin32Error("create test base");
+        DWORD written = 0;
+        if (!WriteFile(file.value, baseContents().data(), baseSize, &written, nullptr)) {
+            throwLastWin32Error("populate test base");
+        }
+        if (written != baseSize) throw std::runtime_error("short write to test base");
+        return [path] { return std::make_unique<FileSource>(path); };
+    }
+};
+
+TEST_F(FileVolumeTest, ReadsAcrossSyntheticHeaderOverlappedBaseAndPrivateOverlay) {
+    auto disk = connectFrom();
+    writeSector(disk, prefix + sector, 0xd1);
+    // 一次读取依次经过填充扇区、源文件、RPD 和源文件，所有段都写回同一请求的正确位置。
+    Bytes expected(sector, 0);
+    expected.insert(expected.end(), baseContents().begin(), baseContents().begin() + 3 * sector);
+    std::fill_n(expected.begin() + 2 * sector, sector, uint8_t{0xd1});
+    EXPECT_EQ(readDisk(disk, prefix - sector, 4 * sector), expected);
+}
 
 TEST_F(VolumeTest, MergesIntervalsAndReadsMixedRanges) {
     auto disk = connectFrom();
@@ -229,6 +369,92 @@ TEST_F(VolumeTest, ClientsHaveIndependentViews) {
     expectIndex(writeback(secondIp, ".rpi"), {prefix + sector, prefix + 2 * sector});
 }
 
+TEST_F(VolumeTest, OverlapsReadsOnOneConnectionAndOrdersWriteAndFlush) {
+    constexpr uint64_t a1 = 0x100000001ULL;
+    constexpr uint64_t a2 = a1 + 1, a3 = a1 + 2, a4 = a1 + 3, a5 = a1 + 4;
+    auto client = connectPipeline();
+    gate().hold();
+    sendBytes(client, requestHeader(nbd::read, a1, prefix, sector));
+    ASSERT_TRUE(gate().waitForRead()); // 此时 A1 已到达磁盘端，直到 release() 才能返回。
+
+    sendBytes(client, requestHeader(nbd::read, a2, prefix + sector, sector));
+    sendBytes(client, requestHeader(nbd::write, a3, prefix, sector));
+    const Bytes replacement(sector, 0xce);
+    sendBytes(client, replacement);
+    sendBytes(client, requestHeader(nbd::flush, a4, 0, 0));
+    sendBytes(client, requestHeader(nbd::read, a5, prefix, sector));
+
+    ASSERT_EQ(readSuccessCookie(client), a2);
+    Bytes data(sector);
+    client.read(data.data(), data.size());
+    EXPECT_EQ(data, Bytes(baseContents().begin() + sector, baseContents().begin() + 2 * sector));
+    expectIndex(writeback(firstIp, ".rpi"), {});
+    gate().release();
+
+    // 匹配 cookie 验证每条读回复的完整载荷。写/刷盘的磁盘执行有顺序，回复无需按编号排列。
+    std::vector<uint64_t> received;
+    for (unsigned i = 0; i < 4; ++i) {
+        const uint64_t cookie = readSuccessCookie(client);
+        received.push_back(cookie);
+        if (cookie == a1 || cookie == a5) {
+            client.read(data.data(), data.size());
+            const Bytes original(baseContents().begin(), baseContents().begin() + sector);
+            EXPECT_EQ(data, cookie == a1 ? original : replacement);
+        } else {
+            ASSERT_TRUE(cookie == a3 || cookie == a4);
+        }
+    }
+    std::sort(received.begin(), received.end());
+    EXPECT_EQ(received, (std::vector<uint64_t>{a1, a3, a4, a5}));
+    expectIndex(writeback(firstIp, ".rpi"), {prefix, prefix + sector});
+}
+
+TEST_F(VolumeTest, FragmentedWritesLetOtherClientsProgressAndDiscardIncompletePayloads) {
+    auto other = connectFrom(secondIp);
+    const Bytes replacement(sector, 0xec);
+    {
+        auto client = connectPipeline();
+        const auto header = requestHeader(nbd::write, 11, prefix, sector);
+        client.write(header.data(), 12);
+        EXPECT_EQ(readDisk(other, prefix, baseSize), baseContents());
+
+        client.write(header.data() + 12, header.size() - 12);
+        client.write(replacement.data(), 37);
+        EXPECT_EQ(readDisk(other, prefix, baseSize), baseContents());
+        client.write(replacement.data() + 37, replacement.size() - 37);
+        ASSERT_EQ(readSuccessCookie(client), 11u);
+
+        // 第二个 WRITE 的正文只发送一半便断开。第一次已确认的修改应保留。
+        sendBytes(client, requestHeader(nbd::write, 12, prefix + sector, sector));
+        client.write(replacement.data(), sector / 2);
+    }
+    auto reconnected = reconnectFrom();
+    Bytes expected = baseContents();
+    std::copy(replacement.begin(), replacement.end(), expected.begin());
+    EXPECT_EQ(readDisk(reconnected, prefix, baseSize), expected);
+    expectIndex(writeback(firstIp, ".rpi"), {prefix, prefix + sector});
+}
+
+TEST_F(VolumeTest, DrainsAcceptedReadWhenClientClosesOnlyItsSendSide) {
+    auto client = connectPipeline();
+    gate().hold();
+    sendBytes(client, requestHeader(nbd::read, 91, prefix, sector));
+    ASSERT_TRUE(gate().waitForRead());
+    ASSERT_EQ(shutdown(client.fd, SD_SEND), 0);
+
+    // 服务端可以观察到 FIN，但第一笔 READ 的响应仍可发回。同一时刻另一台客户机能正常读盘。
+    auto other = connectFrom(secondIp);
+    EXPECT_EQ(readDisk(other, prefix + sector, sector),
+              Bytes(baseContents().begin() + sector, baseContents().begin() + 2 * sector));
+    gate().release();
+    ASSERT_EQ(readSuccessCookie(client), 91u);
+    Bytes data(sector);
+    client.read(data.data(), data.size());
+    EXPECT_EQ(data, Bytes(baseContents().begin(), baseContents().begin() + sector));
+    char byte;
+    EXPECT_EQ(recv(client.fd, &byte, 1, 0), 0);
+}
+
 TEST_F(VolumeTest, IndexFailureIsRolledBack) {
     auto disk = connectFrom();
     const auto path = writeback(firstIp, ".rpi");
@@ -256,16 +482,12 @@ TEST_F(VolumeTest, KeepsWritebackAfterTransportLossAndManualDisconnect) {
         auto disk = connectFrom();
         writeSector(disk, prefix, 0xee);
     } // Close the socket without DISC or FINISH.
-    waitForLastConnection();
-
     {
-        auto disk = connectFrom();
+        auto disk = reconnectFrom();
         EXPECT_EQ(readDisk(disk, prefix, sector), Bytes(sector, 0xee));
         EXPECT_EQ(disk.request(nbd::disconnect, 0, nullptr, 0), 0u);
     }
-    waitForLastConnection();
-
-    auto disk = connectFrom();
+    auto disk = reconnectFrom();
     EXPECT_EQ(readDisk(disk, prefix, sector), Bytes(sector, 0xee));
 }
 
@@ -276,7 +498,6 @@ TEST_F(VolumeTest, FinishDeletesOnlyTheRequestingClientsWriteback) {
     writeSector(b, prefix, 0xdd);
 
     ASSERT_EQ(a.request(nbd::finishSession, 0, nullptr, 0), 0u);
-    waitForLastConnection();
     EXPECT_FALSE(std::filesystem::exists(writeback(firstIp, ".rpi")));
     EXPECT_FALSE(std::filesystem::exists(writeback(firstIp, ".rpd")));
     EXPECT_EQ(readDisk(b, prefix, sector), Bytes(sector, 0xdd));
@@ -409,7 +630,6 @@ TEST_F(VolumeTest, NormalShutdownDiscardsLocalAndSpilledSectorsOnRemount) {
         ASSERT_TRUE(SetEvent(signal.value));
         session.finishShutdown();
     }
-    waitForLastConnection();
     EXPECT_FALSE(std::filesystem::exists(writeback(firstIp, ".rpd")));
     EXPECT_FALSE(std::filesystem::exists(writeback(firstIp, ".rpi")));
 

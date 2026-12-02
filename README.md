@@ -8,7 +8,7 @@
 
 | VS 项目 | 生成的程序 | 适合在哪里下断点 |
 |---|---|---|
-| Server | `mini-server.exe` | [VolumeView](src/Server/volume_view.hpp) 处理第一阶段区间读写 |
+| Server | `mini-server.exe` | [NbdSession](src/Server/nbd_server.cpp) 调度连接请求，[VolumeIo](src/Server/disk_port.cpp) 推进每笔磁盘读写 |
 | Client | `mini-client.exe` | [客户端分派](src/Client/dispatch.hpp) 将 Windows 的扇区号和扇区数转换为字节偏移和长度 |
 | Driver | `wnbd.sys` | [SCSI 命令分派](src/Driver/driver/io_opcode.h) 和 [向客户端交付 I/O](src/Driver/driver/wnbd_dispatch.c) |
 | IoTests | `io-test.exe` | [GoogleTest 回环测试](tests/volume_test.cpp) 通过 TCP 验证两个源 IP 各自读回的字节 |
@@ -65,6 +65,12 @@ mini-client.exe map 192.168.234.1 11809 F --local-writeback-mib 64
 
 磁盘级 `FLUSH` 只刷新服务端已收到的写入，本地修改保留到当前映射结束。服务模式下正常关机或重启会通过 `FINISH_SESSION` 清理服务端回写。要在 VM 验证显式 FUA（强制持久化写入）的拒绝行为，需要加载本版本的已签名驱动。旧版本会在交付写请求前清除 FUA 标志。
 
+## 第四阶段服务端 IOCP
+
+- 网络端口接收 `AcceptEx`、`WSARecv` 和 `WSASend` 的完成通知。每条连接按完整报文解析，提交 A1 的磁盘读后立即接收 A2。
+- 磁盘端口处理基础卷和回写文件的重叠读写。同一连接的连续读允许同时在途。写、刷盘和结束会话等前序磁盘操作完成后独占该视图，再放行后续请求。同步刷盘在后台线程执行。
+- 每条连接最多保留 8 笔已完整接收、尚未发完回复的请求。完整回复依次发送，携带各自的 NBD 请求编号。日常客户端仍逐笔发送。同连接多笔在途由 `VolumeTest.OverlapsReadsOnOneConnectionAndOrdersWriteAndFlush` 直接发送 NBD 报文验证。
+
 ## 日志
 
 服务端和前台客户端把同一条日志写入控制台和 `%APPDATA%\SharedDiskTest` 下的 `mini-server.log` 或 `mini-client.log`。客户端以 Windows 服务运行时，日志写入该客户机的 `%ProgramData%\SharedDiskTest\mini-client.log`，服务错误也可在应用程序事件日志里查看。日志使用 UTF-8，启动后追加写入。
@@ -89,7 +95,7 @@ mini-client.exe map 192.168.234.1 11809 F --local-writeback-mib 64
 .\out\x64\Debug\io-test.exe
 ```
 
-**跟一次区间合并。** 将 IoTests 设为启动项目，给 `VolumeView::write()` 设断点，在项目的调试参数里填 `--gtest_filter=VolumeTest.MergesIntervalsAndReadsMixedRanges`，按 F5。
+**跟一次区间合并。** 将 IoTests 设为启动项目，给 `VolumeIo::prepareWrite()` 和 `VolumeIo::indexFinished()` 设断点，在项目的调试参数里填 `--gtest_filter=VolumeTest.MergesIntervalsAndReadsMixedRanges`，按 F5。
 
 **核对日志。** `tests\smoke.ps1` 会跑 GoogleTest，并检查详细日志、I/O 汇总及启动参数校验。可以从 CMD 启动。
 

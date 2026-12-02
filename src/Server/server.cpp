@@ -1,8 +1,14 @@
 #include "nbd_server.hpp"
 #include "raw_volume.hpp"
-#include <thread>
 
 static constexpr logging::Module LOG{"Server.NBD"};
+
+// 控制台回调只唤醒主线程，由主线程按顺序关闭两个 IOCP。
+static Handle stopEvent{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+static BOOL WINAPI stopServer(DWORD signal) {
+    if (signal != CTRL_C_EVENT && signal != CTRL_BREAK_EVENT) return FALSE;
+    return SetEvent(stopEvent.value);
+}
 
 static std::wstring driveName(std::wstring drive) {
     if (drive.size() != 2 || drive[1] != L':') {
@@ -56,7 +62,7 @@ int wmain(int argc, wchar_t** argv) {
         const auto address = endpoint(logging::utf8(ip).c_str(), logging::utf8(port).c_str());
         const auto exports = openExport(argv[4], argv[6]);
 
-        Socket listener(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
+        Socket listener(WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, nullptr, 0, WSA_FLAG_OVERLAPPED));
         BOOL exclusive = TRUE;
         setsockopt(listener.fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&exclusive), sizeof(exclusive));
         if (bind(listener.fd, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) != 0) {
@@ -65,23 +71,13 @@ int wmain(int argc, wchar_t** argv) {
         if (listen(listener.fd, 8) != 0) {
             throw std::runtime_error("listen failed");
         }
+        if (!stopEvent.value) throw std::runtime_error("create shutdown event failed");
+        NbdServer server(std::move(listener), exports);
+        if (!SetConsoleCtrlHandler(stopServer, TRUE)) throwLastWin32Error("set shutdown handler");
         LOG >> "ready: listen=" >> ip >> ':' >> port >> " export=" >> exports->name() >> " bytes=" >> exports->size();
-        for (;;) {
-            sockaddr_in remote{};
-            int length = sizeof(remote);
-            Socket client(accept(listener.fd, reinterpret_cast<sockaddr*>(&remote), &length));
-            if (!exports->tryReserveConnection()) continue;
-
-            try {
-                std::thread([exports, remote, client = std::move(client)]() mutable {
-                    serveNbd(std::move(client), *exports, remote);
-                    exports->releaseConnection();
-                }).detach();
-            } catch (...) {
-                exports->releaseConnection();
-                throw;
-            }
-        }
+        WaitForSingleObject(stopEvent.value, INFINITE);
+        SetConsoleCtrlHandler(stopServer, FALSE);
+        return 0;
     } catch (const std::exception& e) {
         LOG.error() >> e.what();
         return 1;

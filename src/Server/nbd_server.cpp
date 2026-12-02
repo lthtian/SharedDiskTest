@@ -1,171 +1,337 @@
 #include "nbd_server.hpp"
+#include "nbd_queue.hpp"
+#include "disk_port.hpp"
+#include "network_port.hpp"
+#include <deque>
 
-static constexpr logging::Module LOG{"Server.NBD"};
+namespace {
+constexpr logging::Module LOG{"Server.NBD"};
 
-static void optionReply(const Socket& s, uint32_t option, uint32_t kind, const Bytes& body = {}) {
-    Bytes h;
-    put(h, nbd::optionReply, 8); put(h, option, 4); put(h, kind, 4); put(h, body.size(), 4);
-    h.insert(h.end(), body.begin(), body.end());
-    sendBytes(s, h);
+void appendOption(Bytes& frame, uint32_t option, uint32_t kind, const Bytes& body = {}) {
+    put(frame, nbd::optionReply, 8);
+    put(frame, option, 4);
+    put(frame, kind, 4);
+    put(frame, body.size(), 4);
+    frame.insert(frame.end(), body.begin(), body.end());
 }
 
-static std::shared_ptr<VolumeView> negotiate(const Socket& s, Exports& exports, const std::string& peer,
-                                           unsigned peerPort, std::string& name, std::unique_lock<std::mutex>& lease) {
-    Bytes hello;
-    put(hello, nbd::magic, 8); put(hello, nbd::optionMagic, 8); put(hello, 3, 2);
-    sendBytes(s, hello);
-    uint8_t flags[4]; s.read(flags, sizeof(flags));
-    uint32_t client = static_cast<uint32_t>(number(flags, 4));
-    if (!(client & 1) || (client & ~3u)) {
-        throw std::runtime_error("unsupported NBD handshake flags");
-    }
-    for (;;) {
-        uint8_t header[16]; s.read(header, sizeof(header));
-        if (number(header, 8) != nbd::optionMagic) {
-            throw std::runtime_error("invalid NBD option magic");
-        }
-        auto op = static_cast<uint32_t>(number(header + 8, 4));
-        auto len = static_cast<uint32_t>(number(header + 12, 4));
-        if (len > 4096) {
-            throw std::runtime_error("NBD option too large");
-        }
-        Bytes body(len); s.read(body.data(), len);
-        if (op == nbd::abortOption) { optionReply(s, op, 1); return nullptr; }
-        if (op != nbd::exportName && op != nbd::go) { optionReply(s, op, 0x80000001); continue; }
-        bool wantBlockSize = false;
-        if (op == nbd::exportName) name.assign(body.begin(), body.end());
-        else {
-            if (len < 6) {
-                throw std::runtime_error("short NBD GO");
-            }
-            size_t n = static_cast<size_t>(number(body.data(), 4));
-            if (n > len - 6) {
-                throw std::runtime_error("invalid NBD export name");
-            }
-            size_t items = static_cast<size_t>(number(body.data() + 4 + n, 2));
-            if (len != 6 + n + 2 * items) {
-                throw std::runtime_error("invalid NBD info list");
-            }
-            name.assign(body.begin() + 4, body.begin() + 4 + n);
-            for (size_t i = 0; i < items; ++i)
-                if (number(body.data() + 6 + n + i * 2, 2) == 3) wantBlockSize = true;
-        }
-        // 握手时用导出名和源 IP 选好回写视图，后续读写沿用这份视图。
-        auto view = exports.attach(name, peer, lease);
-        if (!view || !lease.owns_lock()) {
-            LOG.error() >> "attach refused ip=" >> peer >> " peer_port=" >> peerPort
-                        >> " export=" >> name >> " reason=" >> (view ? "busy" : "unknown export");
-            if (op == nbd::exportName) throw std::runtime_error("unknown or busy export");
-            optionReply(s, op, view ? 0x80000002u : 0x80000006u);
-            continue;
-        }
-        Bytes info;
-        if (op == nbd::go) put(info, 0, 2); // NBD_INFO_EXPORT
-        put(info, view->size(), 8); put(info, nbd::serverFlags, 2);
-        if (op == nbd::go) {
-            optionReply(s, op, 3, info);
-            if (wantBlockSize) {
-                Bytes sizes;
-                put(sizes, 3, 2);
-                put(sizes, 512, 4);
-                put(sizes, 4096, 4);
-                put(sizes, nbd::maxIo, 4);
-                optionReply(s, op, 3, sizes);
-            }
-            optionReply(s, op, 1);
-        } else {
-            if (!(client & 2)) info.resize(info.size() + 124);
-            sendBytes(s, info);
-        }
-        LOG >> "attached " >> peer >> " to export " >> name >> " peer_port=" >> peerPort;
-        return view;
-    }
-}
-
-void serveNbd(Socket s, Exports& exports, const sockaddr_in& remote) {
-    char ip[INET_ADDRSTRLEN]{};
-    if (!inet_ntop(AF_INET, &remote.sin_addr, ip, sizeof(ip))) return;
-
-    const std::string peer(ip);
-    const auto peerPort = ntohs(remote.sin_port);
+struct ExportOption {
     std::string name;
-    logging::IoSummary io(peer, peerPort, name);
-    bool attached = false;
-    const char* endReason = "connection_error";
-    const char* writeback = "retained";
-    try {
-        configureStream(s);
-        DWORD timeout = 15000;
-        setsockopt(s.fd, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
-        // 析构顺序与声明相反，先释放连接持有的锁，再释放视图引用。
-        std::shared_ptr<VolumeView> view;
-        std::unique_lock<std::mutex> lease;
-        view = negotiate(s, exports, peer, peerPort, name, lease);
-        attached = static_cast<bool>(view);
-        timeout = 0; // An idle mounted disk must stay connected.
-        setsockopt(s.fd, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeout), sizeof(timeout));
-        while (view) {
-            // NBD 请求头里的 offset 和 length 已经以字节为单位。
-            uint8_t h[28]; s.read(h, sizeof(h));
-            if (number(h, 4) != nbd::requestMagic) {
-                throw std::runtime_error("invalid NBD request magic");
-            }
-            auto flags = number(h + 4, 2);
-            auto op = number(h + 6, 2);
-            uint64_t offset = number(h + 16, 8);
-            uint32_t length = static_cast<uint32_t>(number(h + 24, 4));
-            DiskRequest request{peer, name, number(h + 8, 8), peerPort};
-            // 普通断开只结束连接，保留回写供同 IP 重新挂载。
-            if (op == nbd::disconnect) {
-                endReason = "client_disconnect";
-                break;
-            }
-            if (op != nbd::flush)
-                LOG.trace() >> nbd::operationName(op) >> " receive " >> request >> " offset=" >> offset >> " bytes=" >> length;
-            if (length > nbd::maxIo) {
-                throw std::runtime_error("oversized request");
-            }
-            Bytes data(length);
-            if (op == nbd::write) s.read(data.data(), length);
-            uint32_t error = 0;
-            const auto size = view->size();
-            if (flags || offset > size || length > size - offset) error = 22;
-            else if (offset % 512 || length % 512) error = 22;
-            else {
-                try {
-                    if (op == nbd::read) view->read(offset, data.data(), length, request);
-                    else if (op == nbd::write) view->write(offset, data.data(), length, request);
-                    else if (op == nbd::flush && !offset && !length) view->flush();
-                    else if (op == nbd::finishSession && !offset && !length) {
-                        // 这是客户机预关机发出的会话结束请求。完成清理后才返回成功。
-                        writeback = "cleanup_failed";
-                        exports.discard(peer, *view, request);
-                        writeback = "deleted";
-                        endReason = "clean_finish";
-                    } else error = 22;
-                } catch (const std::exception& e) {
-                    LOG.error() >> "storage " >> request >> " op=" >> nbd::operationName(op) >> " error=" >> e.what();
-                    error = 5;
-                }
-            }
-            Bytes reply;
-            put(reply, nbd::replyMagic, 4); put(reply, error, 4);
-            reply.insert(reply.end(), h + 8, h + 16); // opaque request cookie
-            sendBytes(s, reply);
-            if (!error && op == nbd::read) s.write(data.data(), length);
-            if (error) LOG.error() >> nbd::operationName(op) >> " reply " >> request >> " nbd_error=" >> error;
-            else if (op != nbd::flush) {
-                LOG.trace() >> nbd::operationName(op) >> " reply " >> request >> " result=OK";
-                io.record(nbd::operationName(op), length, request.io);
-            }
-            if (!error && op == nbd::finishSession) break;
-        }
-    } catch (const std::exception& e) {
-        LOG.error() >> "connection ip=" >> peer >> " peer_port=" >> peerPort >> " export=" >> name >> " error=" >> e.what();
+    bool blockSize = false;
+};
+
+ExportOption parseExport(uint32_t option, const Bytes& body) {
+    if (option == nbd::exportName) return {std::string(body.begin(), body.end()), false};
+    if (body.size() < 6) throw std::runtime_error("short NBD GO");
+    size_t length = static_cast<size_t>(number(body.data(), 4));
+    if (length > body.size() - 6) throw std::runtime_error("invalid export name size");
+    const size_t items = static_cast<size_t>(number(body.data() + 4 + length, 2));
+    if (body.size() != 6 + length + items * 2) throw std::runtime_error("invalid NBD info list");
+    ExportOption result{std::string(body.begin() + 4, body.begin() + 4 + length), false};
+    for (size_t i = 0; i < items; ++i) {
+        if (number(body.data() + 6 + length + i * 2, 2) == 3) result.blockSize = true;
     }
-    io.finish();
-    if (attached) {
-        LOG >> "disconnected ip=" >> peer >> " peer_port=" >> peerPort >> " export=" >> name
-            >> " reason=" >> endReason >> " writeback=" >> writeback;
-    }
+    return result;
 }
+
+// 握手、接收进度、调度与回包状态均在连接的网络回调中推进。
+class NbdSession : public std::enable_shared_from_this<NbdSession> {
+public:
+    NbdSession(std::shared_ptr<NetworkConnection> connection, std::shared_ptr<Exports> exports,
+               DiskPort& disk)
+        : connection(std::move(connection)), exports(std::move(exports)), disk(disk),
+          port(ntohs(this->connection->peer().sin_port)), summary(peer, port, name) {
+        char address[INET_ADDRSTRLEN]{};
+        if (!inet_ntop(AF_INET, &this->connection->peer().sin_addr, address, sizeof(address)))
+            throw std::runtime_error("invalid IPv4 peer");
+        peer = address;
+    }
+
+    ~NbdSession() {
+        if (reserved) exports->releaseConnection();
+    }
+
+    void start() {
+        reserved = exports->tryReserveConnection();
+        if (!reserved) { connection->close(); return; }
+        const auto self = shared_from_this();
+        connection->onClose([self] { self->disconnected(); });
+        Bytes hello;
+        put(hello, nbd::magic, 8); put(hello, nbd::optionMagic, 8); put(hello, 3, 2);
+        connection->sendAll(std::move(hello), [self] {
+            self->connection->recvExact(4, [self](Bytes flags) {
+                self->clientFlags = static_cast<uint32_t>(number(flags.data(), 4));
+                if (!(self->clientFlags & 1) || (self->clientFlags & ~3u))
+                    throw std::runtime_error("unsupported NBD handshake flags");
+                self->receiveOption();
+            });
+        });
+    }
+
+private:
+    struct Reply {
+        Bytes frame;          // 完整的响应头和可选读数据。
+        Request request;      // 发送成功后记入此请求的统计。
+        uint32_t error;       // NBD 返回码。
+    };
+
+    void receiveOption() {
+        const auto self = shared_from_this();
+        connection->recvExact(16, [self](Bytes header) {
+            if (number(header.data(), 8) != nbd::optionMagic) throw std::runtime_error("invalid NBD option");
+            const auto option = static_cast<uint32_t>(number(header.data() + 8, 4));
+            const auto length = static_cast<size_t>(number(header.data() + 12, 4));
+            if (length > 4096) throw std::runtime_error("NBD option too large");
+            if (!length) { self->handleOption(option, {}); return; }
+            self->connection->recvExact(length, [self, option](Bytes body) { self->handleOption(option, body); });
+        });
+    }
+
+    void optionResult(uint32_t option, uint32_t code, bool closeAfter = false) {
+        Bytes reply;
+        appendOption(reply, option, code);
+        connection->sendAll(std::move(reply), [self = shared_from_this(), closeAfter] {
+            if (closeAfter) self->connection->close();
+            else self->receiveOption();
+        });
+    }
+
+    void handleOption(uint32_t option, const Bytes& body) {
+        if (option == nbd::abortOption) { optionResult(option, 1, true); return; }
+        if (option != nbd::exportName && option != nbd::go) { optionResult(option, 0x80000001u); return; }
+        const auto selected = parseExport(option, body);
+        const auto self = shared_from_this();
+        // 打开源卷和回写文件可能阻塞；挂盘期间其他连接仍可收发。
+        disk.runBlocking([self, option, selected] {
+            try {
+                auto view = self->exports->attach(selected.name, self->peer, self);
+                self->connection->post([self, option, selected, view] {
+                    if (!self->closed) self->attached(option, selected, view);
+                });
+            } catch (const std::exception& e) {
+                LOG.error() >> "attach failed ip=" >> self->peer >> " error=" >> e.what();
+                self->connection->post([self] { self->connection->close(); });
+            }
+        });
+    }
+
+    void attached(uint32_t option, const ExportOption& selected, const std::shared_ptr<VolumeView>& result) {
+        if (!result) {
+            const bool busy = exports->name() == selected.name;
+            LOG.error() >> "attach refused ip=" >> peer >> " export=" >> selected.name
+                        >> " reason=" >> (busy ? "busy" : "unknown export");
+            if (option == nbd::exportName) connection->close();
+            else optionResult(option, busy ? 0x80000002u : 0x80000006u);
+            return;
+        }
+        name = selected.name;
+        view = result;
+        Bytes info, reply;
+        if (option == nbd::go) put(info, 0, 2);
+        put(info, view->size(), 8); put(info, nbd::serverFlags, 2);
+        if (option == nbd::go) {
+            appendOption(reply, option, 3, info);
+            if (selected.blockSize) {
+                Bytes sizes;
+                put(sizes, 3, 2); put(sizes, 512, 4); put(sizes, 4096, 4); put(sizes, nbd::maxIo, 4);
+                appendOption(reply, option, 3, sizes);
+            }
+            appendOption(reply, option, 1);
+        } else {
+            reply = std::move(info);
+            if (!(clientFlags & 2)) reply.resize(reply.size() + 124);
+        }
+        LOG >> "attached " >> peer >> " to export " >> name >> " peer_port=" >> port;
+        const auto self = shared_from_this();
+        connection->sendAll(std::move(reply), [self] {
+            self->connection->handshakeComplete();
+            self->connection->onReadEof([self] {
+                self->receiving = false;
+                self->inputEnded = true;
+                self->receiveOrDrain();
+            });
+            self->receiveOrDrain();
+        });
+    }
+
+    void receiveOrDrain() {
+        if (closed || receiving) return;
+        if (inputEnded) {
+            if (!outstanding) connection->close();
+            return;
+        }
+        // 名额到回复发完才归还，慢接收端也不能无限积压响应缓冲。
+        if (outstanding >= maxInFlight) return;
+        receiving = true;
+        connection->recvExact(28, [self = shared_from_this()](Bytes header) { self->receivedHeader(header); });
+    }
+
+    void receivedHeader(const Bytes& header) {
+        const auto* h = header.data();
+        if (number(h, 4) != nbd::requestMagic) throw std::runtime_error("invalid NBD request magic");
+        const auto op = static_cast<uint16_t>(number(h + 6, 2));
+        if (op == nbd::disconnect) {
+            reason = "client_disconnect";
+            receiving = false;
+            inputEnded = true;
+            receiveOrDrain();
+            return;
+        }
+        const auto offset = number(h + 16, 8);
+        const auto length = static_cast<uint32_t>(number(h + 24, 4));
+        if (length > nbd::maxIo) throw std::runtime_error("oversized request");
+        const auto size = view->size();
+        const bool validRange = offset <= size && length <= size - offset && !(offset % 512) && !(length % 512);
+        const bool validOp = op == nbd::read || op == nbd::write ||
+                             ((op == nbd::flush || op == nbd::finishSession) && offset == 0 && length == 0);
+        const uint32_t error = validRange && validOp && !number(h + 4, 2) ? 0 : 22;
+        auto request = std::make_shared<NbdRequest>(NbdRequest{{peer, name, number(h + 8, 8), port}, op,
+                                                               offset, length, error, {}});
+        if (op != nbd::flush)
+            LOG.trace() >> nbd::operationName(op) >> " receive " >> request->context
+                        >> " offset=" >> offset >> " bytes=" >> length;
+        if (op == nbd::write && length) {
+            connection->recvExact(length, [self = shared_from_this(), request](Bytes body) {
+                request->data = std::move(body);
+                self->enqueue(request);
+            });
+        } else {
+            if (op == nbd::read && !error) request->data.resize(length);
+            enqueue(request);
+        }
+    }
+
+    void enqueue(const Request& request) {
+        receiving = false;
+        ++outstanding;
+        if (!request->error && request->op == nbd::finishSession) inputEnded = true;
+        requests.push(request);
+        dispatchReady();
+        receiveOrDrain();
+    }
+
+    void dispatchReady() {
+        while (!closed) {
+            const auto request = requests.takeReady();
+            if (!request) return;
+            if (request->error) {
+                requests.complete(request);
+                queueReply(request, request->error);
+            } else {
+                submit(request);
+            }
+        }
+    }
+
+    void submit(const Request& request) {
+        const auto self = shared_from_this();
+        // 磁盘回调只投递结果。连接的读计数、写屏障和发送队列由网络端更新。
+        auto done = [self, request](uint32_t error) {
+            self->connection->post([self, request, error] { self->diskDone(request, error); });
+        };
+        try {
+            if (request->op == nbd::finishSession) {
+                disk.runBlocking([self, request, done] {
+                    try {
+                        self->exports->discard(self->peer, *self->view, request->context);
+                        done(0);
+                    } catch (const std::exception& e) {
+                        LOG.error() >> "cleanup " >> request->context >> " error=" >> e.what();
+                        done(5);
+                    }
+                });
+            } else {
+                disk.submit(view, request->op, request->offset, request->data, request->context, done);
+            }
+        } catch (const std::exception& e) {
+            LOG.error() >> "submit " >> request->context >> " error=" >> e.what();
+            done(5);
+        }
+    }
+
+    void diskDone(const Request& request, uint32_t error) {
+        if (closed) return;
+        requests.complete(request);
+        if (request->op == nbd::finishSession) {
+            inputEnded = !error;
+            writeback = error ? "cleanup_failed" : "deleted";
+            if (!error) reason = "clean_finish";
+        }
+        queueReply(request, error);
+        dispatchReady();
+        receiveOrDrain();
+    }
+
+    void queueReply(const Request& request, uint32_t error) {
+        Bytes reply;
+        const bool payload = !error && request->op == nbd::read;
+        reply.reserve(16 + (payload ? request->length : 0));
+        put(reply, nbd::replyMagic, 4); put(reply, error, 4); put(reply, request->context.id, 8);
+        if (payload) reply.insert(reply.end(), request->data.begin(), request->data.end());
+        Bytes{}.swap(request->data);
+        replies.push_back({std::move(reply), request, error});
+        sendNext();
+    }
+
+    void sendNext() {
+        if (closed || sending || replies.empty()) return;
+        sending = true;
+        auto reply = std::move(replies.front());
+        replies.pop_front();
+        connection->sendAll(std::move(reply.frame), [self = shared_from_this(), request = reply.request, error = reply.error] {
+            const auto operation = nbd::operationName(request->op);
+            if (error) LOG.error() >> operation >> " reply " >> request->context >> " nbd_error=" >> error;
+            else if (request->op != nbd::flush) {
+                LOG.trace() >> operation >> " reply " >> request->context >> " result=OK";
+                self->summary.record(operation, request->length, request->context.io);
+            }
+            self->sending = false;
+            --self->outstanding;
+            self->sendNext();
+            self->receiveOrDrain();
+        });
+    }
+
+    void disconnected() {
+        closed = true;
+        requests.clear();
+        replies.clear();
+        summary.finish();
+        if (view)
+            LOG >> "disconnected ip=" >> peer >> " peer_port=" >> port >> " export=" >> name
+                >> " reason=" >> reason >> " writeback=" >> writeback;
+    }
+
+    static constexpr unsigned maxInFlight = 8;                // 每连接含待发送回复的请求上限。
+    std::shared_ptr<NetworkConnection> connection;             // 传输层连接与串行网络回调。
+    std::shared_ptr<Exports> exports;                         // 导出卷及不同 IP 的回写视图。
+    DiskPort& disk;                                           // 整个服务端共用的磁盘端口。
+    std::string peer, name;                                   // 客户机地址和协商的导出名。
+    unsigned port;                                            // 对端端口，用于关联日志。
+    logging::IoSummary summary;                               // 本次挂盘的读写统计。
+    std::shared_ptr<VolumeView> view;                         // 当前连接独占的视图。
+    uint32_t clientFlags = 0;                                 // 握手协商的客户端标志。
+    bool reserved = false, closed = false;                    // 连接名额及关闭状态。
+    bool receiving = false, inputEnded = false, sending = false; // 请求流与正在发送的回复。
+    unsigned outstanding = 0;                                 // 已收齐且尚未回完的请求数。
+    NbdRequestQueue requests;                                 // 调度本连接的连续读与独占请求。
+    std::deque<Reply> replies;                                // 已完成的完整回复，依次发送。
+    const char* reason = "connection_error";                  // 断开原因。
+    const char* writeback = "retained";                       // 会话结束时的回写状态。
+};
+} // namespace
+
+struct NbdServer::State {
+    State(Socket listener, std::shared_ptr<Exports> exports) {
+        network.start(std::move(listener), [this, exports](std::shared_ptr<NetworkConnection> connection) {
+            std::make_shared<NbdSession>(std::move(connection), exports, disk)->start();
+        });
+    }
+    ~State() { network.stop(); }
+    NetworkPort network; // 先停止连接。端口对象一直存活到磁盘回调全部收回。
+    DiskPort disk;       // 析构时收完已提交的任务。
+};
+
+NbdServer::NbdServer(Socket listener, std::shared_ptr<Exports> exports)
+    : state(std::make_unique<State>(std::move(listener), std::move(exports))) {}
+NbdServer::~NbdServer() = default;

@@ -29,16 +29,15 @@ public:
     uint64_t size() const { return byteSize; }
 
     bool tryReserveConnection() {
-        // 监听线程申请连接名额，连接线程结束后归还。
-        if (connections.load() >= 16) return false;
-        ++connections;
-        return true;
+        if (connections.fetch_add(1) < 16) return true;
+        --connections;
+        return false;
     }
 
     void releaseConnection() { --connections; }
 
     std::shared_ptr<VolumeView> attach(const std::string& name, const std::string& peer,
-                                      std::unique_lock<std::mutex>& lease) {
+                                      const std::shared_ptr<void>& owner) {
         std::lock_guard<std::mutex> guard(mutex);
         if (name != volumeName) return {};
         // 每个服务端实例只导出一个卷。用源 IP 查找视图，重连时可复用已有回写。
@@ -47,17 +46,18 @@ public:
             const auto path = directory + L"\\" + std::wstring(peer.begin(), peer.end()) +
                               L"_" + std::wstring(volumeName.begin(), volumeName.end());
             auto view = std::make_shared<VolumeView>(openSource(), path);
-            it = views.emplace(peer, std::move(view)).first;
+            it = views.emplace(peer, Entry{std::move(view), {}}).first;
         }
-        // 连接期间独占视图，防止同一 IP 的两条连接同时操作同一对回写文件。
-        lease = it->second->tryAcquireLease();
-        return it->second;
+        // 会话及其在途 I/O 都结束后才允许重连。完成回调可以来自不同线程。
+        if (!it->second.owner.expired()) return {};
+        it->second.owner = owner;
+        return it->second.view;
     }
 
     void discard(const std::string& peer, VolumeView& attached, const DiskRequest& request) {
         std::lock_guard<std::mutex> guard(mutex);
         // 确认请求清理的是该 IP 当前登记的视图，文件清理成功后再从表中移除。
-        if (views.at(peer).get() != &attached) {
+        if (views.at(peer).view.get() != &attached) {
             throw std::runtime_error("invalid shutdown session");
         }
         attached.discard(request);
@@ -65,6 +65,10 @@ public:
     }
 
 private:
+    struct Entry {
+        std::shared_ptr<VolumeView> view;  // 普通断线后仍保留的回写视图。
+        std::weak_ptr<void> owner;         // 当前使用视图的会话。
+    };
     static constexpr logging::Module LOG{"Server.Export"};
     std::atomic<unsigned> connections{0};
     const std::string volumeName;
@@ -72,5 +76,5 @@ private:
     std::wstring directory;
     std::function<std::unique_ptr<VolumeSource>()> openSource;
     std::mutex mutex;
-    std::map<std::string, std::shared_ptr<VolumeView>> views;
+    std::map<std::string, Entry> views;
 };

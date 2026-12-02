@@ -2,12 +2,15 @@
 #include "disk_io.hpp"
 #include <memory>
 
-// 只读数据源以卷内偏移寻址。真实卷和测试数据都通过这个接口供 BaseVolume 读取。
+// 数据源二选一：磁盘卷提供重叠句柄，内存等没有句柄的数据源实现 read。
 class VolumeSource {
 public:
     virtual ~VolumeSource() = default;
     virtual uint64_t length() const = 0;
-    virtual void read(uint64_t offset, uint8_t* output, uint32_t length) = 0;
+    virtual HANDLE overlappedHandle() const { return INVALID_HANDLE_VALUE; }
+    virtual void read(uint64_t, uint8_t*, uint32_t) {
+        throw std::logic_error("volume source has no synchronous reader");
+    }
 };
 
 // 为虚拟盘合成 MBR 和填充区，源卷内容从虚拟盘的 1 MiB 处开始。
@@ -24,35 +27,14 @@ public:
 
     uint64_t size() const { return byteSize; }
 
-    void read(uint64_t offset, uint8_t* out, uint32_t length, DiskRequest& request) {
-        constexpr logging::Module LOG{"Server.BaseVolume"};
-        if (offset > byteSize || length > byteSize - offset) {
-            throw std::runtime_error("read outside export");
-        }
-        if (offset % sectorSize != 0 || length % sectorSize != 0) {
-            throw std::runtime_error("unaligned range read");
-        }
-        if (!length) return;
+    VolumeSource& backing() const { return *source; }
+    static constexpr uint64_t partitionOffset = 1024 * 1024;
 
-        if (offset < partitionOffset) {
-            const auto headerBytes = static_cast<uint32_t>(
-                std::min<uint64_t>(length, partitionOffset - offset));
-            std::memset(out, 0, headerBytes);
-            if (offset == 0) std::memcpy(out, mbr.data(), mbr.size());
-            request.io.headerBytes += headerBytes;
-            LOG.trace() >> "READ " >> request >> " source=synthetic_header offset=" >> offset >> " bytes=" >> headerBytes;
-            offset += headerBytes;
-            out += headerBytes;
-            length -= headerBytes;
+    void readHeader(uint64_t offset, uint8_t* out, uint32_t length) const {
+        std::memset(out, 0, length);
+        if (offset < mbr.size()) {
+            std::memcpy(out, mbr.data() + offset, std::min<uint64_t>(length, mbr.size() - offset));
         }
-        if (!length) return;
-
-        // 越过虚拟盘头部后，把虚拟盘偏移换算成源卷内部的字节偏移。
-        const uint64_t sourcePosition = offset - partitionOffset;
-        source->read(sourcePosition, out, length);
-        request.io.baseBytes += length;
-        LOG.trace() >> "READ " >> request >> " source=base offset=" >> offset
-                    >> " volume_offset=" >> sourcePosition >> " bytes=" >> length;
     }
 
 private:
@@ -81,7 +63,6 @@ private:
     }
 
     static constexpr uint32_t sectorSize = 512;
-    static constexpr uint64_t partitionOffset = 1024 * 1024;
     std::unique_ptr<VolumeSource> source;
     std::array<uint8_t, sectorSize> mbr{};
     uint64_t byteSize;

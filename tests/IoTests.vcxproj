@@ -47,8 +47,12 @@
   <ItemGroup>
     <ClCompile Include="io_test.cpp" />
     <ClCompile Include="volume_test.cpp" />
+    <ClCompile Include="disk_port_test.cpp" />
+    <ClCompile Include="nbd_queue_test.cpp" />
     <ClCompile Include="driver_opcode_test.cpp" />
     <ClCompile Include="..\src\Server\nbd_server.cpp" />
+    <ClCompile Include="..\src\Server\network_port.cpp" />
+    <ClCompile Include="..\src\Server\disk_port.cpp" />
     <ClInclude Include="..\src\Client\dispatch.hpp" />
     <ClInclude Include="..\src\Common\net.hpp" />
     <ClInclude Include="..\src\Common\log.hpp" />

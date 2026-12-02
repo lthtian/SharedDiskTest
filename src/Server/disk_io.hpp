@@ -8,25 +8,21 @@ inline void seekFile(HANDLE file, uint64_t offset) {
         throwLastWin32Error("seek");
     }
 }
-inline void readAt(HANDLE file, uint64_t pos, void* data, DWORD size) {
-    seekFile(file, pos);
-    DWORD bytesRead = 0;
-    if (!ReadFile(file, data, size, &bytesRead, nullptr)) {
-        throwLastWin32Error("read image");
+
+// 只用于设备初始化。重叠句柄上的 IOCTL 也必须使用有效的 OVERLAPPED。
+inline DWORD initializeDiskControl(HANDLE file, DWORD code, void* output = nullptr, DWORD size = 0) {
+    Handle event{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+    if (!event.value) throwLastWin32Error("create disk control event");
+    OVERLAPPED pending{};
+    pending.hEvent = event.value;
+    DWORD bytes = 0;
+    if (!DeviceIoControl(file, code, nullptr, 0, output, size, &bytes, &pending)) {
+        const DWORD error = GetLastError();
+        if (error != ERROR_IO_PENDING) throwWin32Error(error, "initialize disk control");
+        if (!GetOverlappedResult(file, &pending, &bytes, TRUE))
+            throwLastWin32Error("complete disk control");
     }
-    if (bytesRead != size) {
-        throw std::runtime_error("short image read");
-    }
-}
-inline void writeAt(HANDLE file, uint64_t pos, const void* data, DWORD size) {
-    seekFile(file, pos);
-    DWORD bytesWritten = 0;
-    if (!WriteFile(file, data, size, &bytesWritten, nullptr)) {
-        throwLastWin32Error("write overlay");
-    }
-    if (bytesWritten != size) {
-        throw std::runtime_error("short overlay write");
-    }
+    return bytes;
 }
 
 struct DiskRequest {

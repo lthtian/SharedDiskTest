@@ -1,0 +1,421 @@
+#include "disk_port.hpp"
+#include "volume_view.hpp"
+#include <condition_variable>
+#include <thread>
+
+namespace {
+constexpr logging::Module LOG{"Server.DiskIOCP"};
+
+class DiskPacket : public OVERLAPPED {
+public:
+    explicit DiskPacket(std::function<void(DWORD, DWORD)> next)
+        : OVERLAPPED{}, callback(std::move(next)) {}
+
+    void complete(DWORD error, DWORD bytes) { callback(error, bytes); }
+
+private:
+    std::function<void(DWORD, DWORD)> callback; // 投递任务或文件读写的下一步。
+};
+
+struct FreePages {
+    void operator()(void* address) const { VirtualFree(address, 0, MEM_RELEASE); }
+};
+}
+
+struct DiskPort::Impl {
+    Impl() {
+        if (!port.value) throwLastWin32Error("create disk completion port");
+        try {
+            for (unsigned i = 0; i != 2; ++i) workers.emplace_back([this] { run(); });
+        } catch (...) {
+            stopWorkers();
+            throw;
+        }
+    }
+
+    ~Impl() { stopWorkers(); }
+
+    void drain() {
+        std::unique_lock<std::mutex> lock(mutex);
+        drained.wait(lock, [this] { return outstanding == 0; });
+    }
+
+    void started() {
+        std::lock_guard<std::mutex> lock(mutex);
+        ++outstanding;
+    }
+
+    void ended() {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (--outstanding == 0) drained.notify_all();
+    }
+
+    void run() {
+        for (;;) {
+            DWORD bytes = 0;
+            ULONG_PTR key = 0;
+            OVERLAPPED* pending = nullptr;
+            const BOOL ok = GetQueuedCompletionStatus(port.value, &bytes, &key, &pending, INFINITE);
+            const DWORD error = ok ? ERROR_SUCCESS : GetLastError();
+            if (!pending) return;
+            std::unique_ptr<DiskPacket> packet(static_cast<DiskPacket*>(pending));
+            try {
+                packet->complete(error, bytes);
+            } catch (const std::exception& e) {
+                LOG.error() >> "disk completion error=" >> e.what();
+            }
+            packet.reset();
+            ended();
+        }
+    }
+
+    void stopWorkers() {
+        for (size_t i = 0; i != workers.size(); ++i)
+            PostQueuedCompletionStatus(port.value, 0, 0, nullptr);
+        for (auto& worker : workers) worker.join();
+    }
+
+private:
+    friend class DiskPort;
+    Handle port{CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 0)}; // 文件及手动投递共用的磁盘端口。
+    std::vector<std::thread> workers;   // 排空完成包的线程。
+    std::mutex mutex;                   // 保护在途计数及排空通知。
+    std::condition_variable drained;    // 最后一项工作结束时唤醒析构线程。
+    size_t outstanding = 0;             // 包括同步后台任务及其后继操作。
+};
+
+DiskPort::DiskPort() : impl(std::make_unique<Impl>()) {}
+DiskPort::~DiskPort() {
+    // 先在 impl 成员完整有效期间排空：在途任务可能通过本 DiskPort 继续投递后继操作。
+    impl->drain();
+}
+
+void DiskPort::post(std::function<void()> task) {
+    auto* packet = new DiskPacket([task = std::move(task)](DWORD, DWORD) { task(); });
+    impl->started();
+    if (!PostQueuedCompletionStatus(impl->port.value, 0, 0, packet)) {
+        const DWORD error = GetLastError();
+        delete packet;
+        impl->ended();
+        throwWin32Error(error, "post disk task");
+    }
+}
+
+void DiskPort::runBlocking(std::function<void()> task) {
+    struct BlockingTask {
+        Impl* impl;
+        std::function<void()> run;
+
+        static void CALLBACK invoke(PTP_CALLBACK_INSTANCE instance, void* context) {
+            std::unique_ptr<BlockingTask> job(static_cast<BlockingTask*>(context));
+            CallbackMayRunLong(instance);
+            auto* owner = job->impl;
+            try {
+                job->run();
+            } catch (const std::exception& e) {
+                LOG.error() >> "disk background task error=" >> e.what();
+            }
+            job.reset();
+            owner->ended();
+        }
+    };
+    auto* job = new BlockingTask{impl.get(), std::move(task)};
+    impl->started();
+    if (!TrySubmitThreadpoolCallback(BlockingTask::invoke, job, nullptr)) {
+        const DWORD error = GetLastError();
+        delete job;
+        impl->ended();
+        throwWin32Error(error, "submit blocking disk task");
+    }
+}
+
+void DiskPort::associate(HANDLE file) {
+    if (!CreateIoCompletionPort(file, impl->port.value, 0, 0))
+        throwLastWin32Error("associate file with disk completion port");
+}
+
+void DiskPort::transfer(bool write, HANDLE file, uint64_t offset, void* data, DWORD length,
+                        std::function<void(DWORD)> done) {
+    auto* packet = new DiskPacket([length, done = std::move(done)](DWORD error, DWORD bytes) {
+        if (error == ERROR_SUCCESS && bytes != length) error = ERROR_BAD_LENGTH;
+        done(error);
+    });
+    packet->Offset = static_cast<DWORD>(offset);
+    packet->OffsetHigh = static_cast<DWORD>(offset >> 32);
+    impl->started();
+    // 即使同步成功，Windows 也会投递完成包。提交成功后不再访问 packet。
+    const BOOL ok = write ? WriteFile(file, data, length, nullptr, packet)
+                          : ReadFile(file, data, length, nullptr, packet);
+    if (ok) return;
+    const DWORD error = GetLastError();
+    if (error == ERROR_IO_PENDING) return;
+    delete packet;
+    impl->ended();
+    throwWin32Error(error, write ? "submit disk write" : "submit disk read");
+}
+
+// 每笔 NBD 请求独立保留数据、位置和后继步骤。同一请求的子操作依次提交，
+// 不同读请求有各自的 OVERLAPPED，可以同时访问同一文件的不同位置。
+class VolumeIo final : public std::enable_shared_from_this<VolumeIo> {
+public:
+    VolumeIo(DiskPort& disk, std::shared_ptr<VolumeView> target, uint16_t op, uint64_t offset,
+             Bytes& bytes, DiskRequest& context, std::function<void(uint32_t)> callback)
+        : port(disk), view(std::move(target)), operation(op), start(offset), position(offset),
+          data(bytes), request(context), done(std::move(callback)) {}
+
+    void begin() { advance(ERROR_SUCCESS, &VolumeIo::startRequest); }
+
+private:
+    using Next = void (VolumeIo::*)();
+    enum class WritePhase { preparing, writingData, writingIndex, restoring };
+
+    void advance(DWORD error, Next next) {
+        try {
+            if (error) throwWin32Error(error, "disk completion");
+            (this->*next)();
+        } catch (const std::exception& e) {
+            LOG.error() >> "storage " >> request >> " error=" >> e.what();
+            fail();
+        }
+    }
+
+    void fail() {
+        if (phase == WritePhase::restoring) {
+            view->healthy = false;
+            LOG.error() >> "WRITE rollback " >> request >> " result=FAILED";
+        } else if (phase == WritePhase::writingData || phase == WritePhase::writingIndex) {
+            restoreIndex = phase == WritePhase::writingIndex;
+            phase = WritePhase::restoring;
+            overlap = 0;
+            advance(ERROR_SUCCESS, &VolumeIo::restoreNext);
+            return;
+        }
+        finish(5);
+    }
+
+    void finish(uint32_t error) {
+        auto callback = std::move(done);
+        // 存储状态已经确定。通知网络层失败不能触发第二次回滚或重复回复。
+        if (!callback) return;
+        try {
+            callback(error);
+        } catch (const std::exception& e) {
+            LOG.error() >> "notify disk result error=" >> e.what();
+        }
+    }
+
+    void succeed() { finish(0); }
+
+    void startRequest() {
+        if (!view->healthy) throw std::runtime_error("writeback requires inspection");
+        if ((operation != nbd::read && operation != nbd::write && operation != nbd::flush) ||
+            start % 512 || data.size() % 512 || start > view->size() || data.size() > view->size() - start ||
+            data.size() > nbd::maxIo || (operation == nbd::flush && (start || !data.empty()))) {
+            finish(22);
+            return;
+        }
+        std::call_once(view->bindOnce, [this] {
+            try {
+                port.associate(view->data.value);
+                port.associate(view->index.value);
+                const HANDLE source = view->base.backing().overlappedHandle();
+                if (source != INVALID_HANDLE_VALUE) port.associate(source);
+            } catch (...) {
+                view->bindError = std::current_exception();
+            }
+        });
+        if (view->bindError) std::rethrow_exception(view->bindError);
+
+        if (operation == nbd::flush) {
+            background([this] { view->flush(); }, &VolumeIo::succeed);
+        } else if (operation == nbd::read) {
+            readNext();
+        } else {
+            prepareWrite();
+        }
+    }
+
+    void file(bool write, HANDLE handle, uint64_t offset, void* buffer, DWORD length, Next next) {
+        auto self = shared_from_this();
+        port.transfer(write, handle, offset, buffer, length,
+                      [self, next](DWORD error) { self->advance(error, next); });
+    }
+
+    // FlushFileBuffers、EOF 元数据及无句柄测试源由系统线程池处理。
+    // 把操作结果投回磁盘完成端口，沿同一请求的状态继续推进。
+    void background(std::function<void()> work, Next next) {
+        auto self = shared_from_this();
+        port.runBlocking([self, work = std::move(work), next] {
+            DWORD error = ERROR_SUCCESS;
+            try {
+                work();
+            } catch (const std::exception& e) {
+                LOG.error() >> "disk task " >> self->request >> " error=" >> e.what();
+                error = ERROR_IO_DEVICE;
+            }
+            try {
+                self->port.post([self, error, next] { self->advance(error, next); });
+            } catch (const std::exception&) {
+                self->advance(ERROR_IO_DEVICE, next);
+            }
+        });
+    }
+
+    void readNext() {
+        const uint64_t end = start + data.size();
+        while (position < end) {
+            const uint64_t offset = position;
+            const auto range = view->nextRange(offset);
+            const bool covered = range != view->ranges.end() && range->begin <= offset;
+            uint64_t stop = end;
+            if (range != view->ranges.end()) stop = std::min(stop, covered ? range->end : range->begin);
+            if (!covered && offset < BaseVolume::partitionOffset)
+                stop = std::min(stop, BaseVolume::partitionOffset);
+            position = stop;
+            const auto length = static_cast<DWORD>(stop - offset);
+            auto* output = data.data() + (offset - start);
+
+            if (covered) {
+                request.io.writebackBytes += length;
+                LOG.trace() >> "READ " >> request >> " source=RPD range=" >> ByteRange{offset, stop};
+                file(false, view->data.value, offset, output, length, &VolumeIo::readNext);
+                return;
+            }
+            if (offset < BaseVolume::partitionOffset) {
+                view->base.readHeader(offset, output, length);
+                request.io.headerBytes += length;
+                LOG.trace() >> "READ " >> request >> " source=synthetic_header offset=" >> offset >> " bytes=" >> length;
+                continue;
+            }
+            const uint64_t sourceOffset = offset - BaseVolume::partitionOffset;
+            request.io.baseBytes += length;
+            LOG.trace() >> "READ " >> request >> " source=base offset=" >> offset
+                        >> " volume_offset=" >> sourceOffset >> " bytes=" >> length;
+            const HANDLE source = view->base.backing().overlappedHandle();
+            if (source == INVALID_HANDLE_VALUE) {
+                background([this, sourceOffset, output, length] {
+                    view->base.backing().read(sourceOffset, output, length);
+                }, &VolumeIo::readNext);
+            } else {
+                // FILE_FLAG_NO_BUFFERING 要求页对齐。缓冲区归本次读所有，直到完成后复制。
+                if (!aligned) aligned.reset(VirtualAlloc(nullptr, data.size(), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+                if (!aligned) throwLastWin32Error("allocate aligned volume buffer");
+                rawLength = length;
+                file(false, source, sourceOffset, aligned.get(), length, &VolumeIo::copyRawRead);
+            }
+            return;
+        }
+        succeed();
+    }
+
+    void copyRawRead() {
+        std::memcpy(data.data() + (position - start - rawLength), aligned.get(), rawLength);
+        readNext();
+    }
+
+    void prepareWrite() {
+        if (data.empty()) { succeed(); return; }
+        const ByteRange added{start, start + data.size()};
+        const auto first = view->nextRange(start);
+        const bool covered = first != view->ranges.end() && first->begin <= start && added.end <= first->end;
+        if (!covered) merged = view->withRange(added, request);
+
+        uint64_t nextNew = start;
+        view->forOverlaps(added, [&](uint64_t offset, DWORD count) {
+            const ByteRange old{offset, offset + count};
+            overlaps.push_back(old);
+            request.io.overwrittenBytes += count;
+            if (nextNew < offset) LOG.trace() >> "WRITE " >> request >> " action=add range=" >> ByteRange{nextNew, offset};
+            LOG.trace() >> "WRITE " >> request >> " action=overwrite range=" >> old;
+            nextNew = old.end;
+        });
+        if (nextNew < added.end) LOG.trace() >> "WRITE " >> request >> " action=add range=" >> ByteRange{nextNew, added.end};
+        if (!overlaps.empty()) previous.resize(data.size());
+        backupNext();
+    }
+
+    void backupNext() {
+        if (overlap < overlaps.size()) {
+            const auto range = overlaps[overlap++];
+            file(false, view->data.value, range.begin, previous.data() + (range.begin - start),
+                 static_cast<DWORD>(range.end - range.begin), &VolumeIo::backupNext);
+            return;
+        }
+        phase = WritePhase::writingData;
+        file(true, view->data.value, start, data.data(), static_cast<DWORD>(data.size()), &VolumeIo::dataWritten);
+    }
+
+    void dataWritten() {
+        LOG.trace() >> "WRITE " >> request >> " target=RPD range=" >> ByteRange{start, start + data.size()} >> " result=OK";
+        if (merged.empty()) {
+            LOG.trace() >> "RPI " >> request >> " action=unchanged entries=" >> view->ranges.size();
+            succeed();
+            return;
+        }
+        phase = WritePhase::writingIndex;
+        writeIndex(merged);
+    }
+
+    void restoreNext() {
+        if (overlap < overlaps.size()) {
+            const auto range = overlaps[overlap++];
+            file(true, view->data.value, range.begin, previous.data() + (range.begin - start),
+                 static_cast<DWORD>(range.end - range.begin), &VolumeIo::restoreNext);
+            return;
+        }
+        if (restoreIndex) { writeIndex(view->ranges); return; }
+        indexFinished();
+    }
+
+    void writeIndex(std::vector<ByteRange>& entries) {
+        if (entries.size() > MAXDWORD / sizeof(ByteRange)) throw std::runtime_error("index too large");
+        indexBytes = static_cast<DWORD>(entries.size() * sizeof(ByteRange));
+        if (!indexBytes) { resizeIndex(); return; }
+        file(true, view->index.value, 0, entries.data(), indexBytes, &VolumeIo::resizeIndex);
+    }
+
+    void resizeIndex() {
+        // 重叠写不更新共享文件指针，用确定的字节长度截尾，包含回滚到空索引的情况。
+        background([this] {
+            FILE_END_OF_FILE_INFO info{};
+            info.EndOfFile.QuadPart = indexBytes;
+            if (!SetFileInformationByHandle(view->index.value, FileEndOfFileInfo, &info, sizeof(info)))
+                throwLastWin32Error("set index length");
+        }, &VolumeIo::indexFinished);
+    }
+
+    void indexFinished() {
+        if (phase == WritePhase::restoring) {
+            LOG >> "WRITE rollback " >> request >> " result=OK";
+            finish(5);
+            return;
+        }
+        view->ranges.swap(merged);
+        LOG.trace() >> "RPI " >> request >> " action=updated entries=" >> view->ranges.size();
+        succeed();
+    }
+
+    DiskPort& port;                         // 提交重叠文件读写的磁盘端口。
+    std::shared_ptr<VolumeView> view;       // 本请求独占或共享读取的磁盘视图。
+    uint16_t operation;                     // NBD 操作码。
+    uint64_t start;                         // 本次请求的虚拟磁盘起点。
+    uint64_t position;                      // 已计划读取到的虚拟磁盘偏移。
+    Bytes& data;                            // 网络层保留到本次请求完成的缓冲区。
+    DiskRequest& request;                   // 请求编号、对端和统计信息。
+    std::function<void(uint32_t)> done;     // 通知网络层整笔 NBD 请求的结果。
+    std::unique_ptr<void, FreePages> aligned; // 真实卷非缓冲读的对齐空间。
+    DWORD rawLength = 0;                    // 当前在途真实卷读取的长度。
+    WritePhase phase = WritePhase::preparing; // 确定写入失败后需要恢复的文件。
+    std::vector<ByteRange> overlaps;        // 写前必须备份的已有有效区间。
+    Bytes previous;                         // 已有有效区间在写入前的内容。
+    size_t overlap = 0;                     // 下一段需要备份或回滚的区间。
+    std::vector<ByteRange> merged;          // 提交成功后发布的新索引。
+    DWORD indexBytes = 0;                   // 当前要写入和截尾的 RPI 字节数。
+    bool restoreIndex = false;              // 回滚时是否需要恢复 RPI 内容。
+};
+
+void DiskPort::submit(std::shared_ptr<VolumeView> view, uint16_t op, uint64_t offset, Bytes& data,
+                      DiskRequest& request, std::function<void(uint32_t)> done) {
+    auto io = std::make_shared<VolumeIo>(*this, std::move(view), op, offset, data, request, std::move(done));
+    post([io] { io->begin(); });
+}
