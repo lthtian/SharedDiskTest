@@ -6,6 +6,7 @@
 class VolumeView;
 class VolumeIo;
 struct DiskRequest;
+struct DiskPortImpl;
 
 class DiskPort {
 public:
@@ -26,6 +27,5 @@ private:
     void transfer(bool write, HANDLE file, uint64_t offset, void* data, DWORD length,
                   std::function<void(DWORD)> done);
 
-    struct Impl;
-    std::unique_ptr<Impl> impl; // 完成端口、工作线程和在途操作的生命周期。
+    std::unique_ptr<DiskPortImpl> impl; // 完成端口、工作线程和在途操作的生命周期。
 };

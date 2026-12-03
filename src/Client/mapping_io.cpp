@@ -59,7 +59,7 @@ public:
           network(port.value, session.remoteDisk().nativeSocket()),
           dispatch(session.remoteDisk().size(), session.remoteDisk().isReadOnly(),
                    session.remoteDisk().supportsFlush(), session.localWriteback(),
-                   [this](uint16_t op, uint64_t offset, uint8_t* data, uint32_t size, NbdTransport::Completion done) {
+                   [this](uint16_t op, uint64_t offset, uint8_t* data, uint32_t size, NbdTransport::CompleteCb done) {
                        network.submit(op, offset, data, size, std::move(done));
                    }) {
         if (!CreateIoCompletionPort(adapter, port.value, deviceKey, 0))

@@ -8,14 +8,14 @@
 // 由同一完成线程调用。网络按 enqueue 顺序发报文，各笔可按不同顺序回包。
 class AsyncDispatch {
 public:
-    using Submit = std::function<void(uint16_t, uint64_t, uint8_t*, uint32_t, std::function<void(uint32_t)>)>;
-    using Done = std::function<void(WNBD_IO_RESPONSE, uint32_t)>;
+    using SubmitCb = std::function<void(uint16_t, uint64_t, uint8_t*, uint32_t, std::function<void(uint32_t)>)>;
+    using DoneCb = std::function<void(WNBD_IO_RESPONSE, uint32_t)>;
 
-    AsyncDispatch(uint64_t diskSize, bool readOnly, bool flushSupported, LocalWriteback& local, Submit submit)
+    AsyncDispatch(uint64_t diskSize, bool readOnly, bool flushSupported, LocalWriteback& local, SubmitCb submit)
         : diskSectors(diskSize / LocalWriteback::sectorSize), readOnly(readOnly), flushSupported(flushSupported),
           local(local), submit(std::move(submit)) {}
 
-    void enqueue(const WNBD_IO_REQUEST& req, uint8_t* data, size_t capacity, Done done) {
+    void enqueue(const WNBD_IO_REQUEST& req, uint8_t* data, size_t capacity, DoneCb done) {
         if (stopped) throw std::logic_error("dispatch after abort");
         waiting.push_back(std::make_shared<Request>(req, data, capacity, std::move(done)));
         pump();
@@ -29,7 +29,7 @@ public:
 
 private:
     struct Request {
-        Request(const WNBD_IO_REQUEST& req, uint8_t* data, size_t capacity, Done done)
+        Request(const WNBD_IO_REQUEST& req, uint8_t* data, size_t capacity, DoneCb done)
             : req(req), data(data), capacity(capacity), done(std::move(done)) {}
 
         bool reading() const { return req.RequestType == WnbdReqTypeRead; }
@@ -41,7 +41,7 @@ private:
         WNBD_IO_REQUEST req;                              // 驱动请求及原始 RequestHandle。
         uint8_t* data;                                    // 外层持有到驱动回包完成。
         size_t capacity;                                  // 本笔请求可用的缓冲区大小。
-        Done done;                                        // 提交唯一一次驱动回包。
+        DoneCb done;                                      // 提交唯一一次驱动回包。
         std::optional<LocalWriteback::Transfer> transfer; // 跨网络回复保留的本地回写状态。
     };
     using RequestPtr = std::shared_ptr<Request>;
@@ -155,7 +155,7 @@ private:
     const bool readOnly;             // 导出是否只读。
     const bool flushSupported;       // 服务端声明的刷新能力。
     LocalWriteback& local;           // 本次映射私有的内存回写。
-    Submit submit;                   // 按 TCP 顺序投递远端区间。
+    SubmitCb submit;                 // 按 TCP 顺序投递远端区间。
     std::deque<RequestPtr> waiting;  // 被前序本地操作或 FUA 挡住的请求。
     size_t localReads = 0;           // 尚在读取同一本地回写视图的请求数。
     bool exclusive = false;          // 独占操作尚未完成。

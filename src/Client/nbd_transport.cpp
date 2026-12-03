@@ -15,7 +15,7 @@ NbdTransport::~NbdTransport() {
     assert(!sending && !receiving);
 }
 
-void NbdTransport::submit(uint16_t op, uint64_t offset, uint8_t* data, uint32_t length, Completion done) {
+void NbdTransport::submit(uint16_t op, uint64_t offset, uint8_t* data, uint32_t length, CompleteCb done) {
     if (cancelled || !done || length > nbd::maxIo || (length && !data))
         throw std::invalid_argument("invalid async NBD submission");
     if (op != nbd::read && op != nbd::write && !(op == nbd::flush && !length))

@@ -7,14 +7,14 @@
 // 在一个完成线程中推进已经握手的 NBD 连接。调用者持有 socket、端口及磁盘数据缓冲区。
 class NbdTransport {
 public:
-    using Completion = std::function<void(uint32_t)>;
+    using CompleteCb = std::function<void(uint32_t)>;
 
     NbdTransport(HANDLE port, SOCKET socket);
     ~NbdTransport();
     NbdTransport(const NbdTransport&) = delete;
     NbdTransport& operator=(const NbdTransport&) = delete;
 
-    void submit(uint16_t op, uint64_t offset, uint8_t* data, uint32_t length, Completion done);
+    void submit(uint16_t op, uint64_t offset, uint8_t* data, uint32_t length, CompleteCb done);
     bool owns(OVERLAPPED* operation) const;
     void complete(OVERLAPPED* operation, DWORD bytes, DWORD error);
     // 取消后继续取已提交操作的完成包，直到 idle()，再释放调用方的数据缓冲区。
@@ -25,7 +25,7 @@ private:
     struct Request {
         Bytes header;                 // 这笔请求的网络序报文头。
         uint8_t* data = nullptr;      // 调用方保留至完成的磁盘数据。
-        Completion done;              // 请求完成且缓冲区可以复用时通知上层。
+        CompleteCb done;              // 请求完成且缓冲区可以复用时通知上层。
         uint64_t cookie = 0;          // 网络回复携带的请求编号。
         uint64_t offset = 0;          // 虚拟磁盘内的字节偏移。
         uint32_t length = 0;          // 原请求的数据字节数。

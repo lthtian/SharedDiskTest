@@ -13,21 +13,21 @@ class NetworkRuntime;
 
 class NetworkConnection : public std::enable_shared_from_this<NetworkConnection> {
 public:
-    using Received = std::function<void(Bytes)>;
-    using Task = std::function<void()>;
+    using ReceiveCb = std::function<void(Bytes)>;
+    using TaskCb = std::function<void()>;
 
     const sockaddr_in& peer() const { return address; }
 
     // 网络线程调用。允许同时挂起一笔接收和一笔发送。
-    void recvExact(size_t length, Received received);
-    void sendAll(Bytes bytes, Task sent);
-    void onClose(Task callback);
-    void onReadEof(Task callback);
+    void recvExact(size_t length, ReceiveCb received);
+    void sendAll(Bytes bytes, TaskCb sent);
+    void onClose(TaskCb callback);
+    void onReadEof(TaskCb callback);
     void close();
     void handshakeComplete();
 
     // 允许磁盘线程调用。成功入队的任务在网络线程执行一次。
-    bool post(Task callback);
+    bool post(TaskCb callback);
 
 private:
     friend class NetworkRuntime;
@@ -36,8 +36,8 @@ private:
     std::weak_ptr<NetworkRuntime> runtime;  // 网络完成端口生命周期
     Socket socket;                        // 此连接的重叠 I/O socket
     sockaddr_in address;                  // 接入时记录的对端地址
-    Task closedCallback;                  // 断开时释放协议会话
-    Task readEofCallback;                 // 收到 FIN 时丢弃残帧，先排空此前请求的回复
+    TaskCb closedCallback;                // 断开时释放协议会话
+    TaskCb readEofCallback;               // 收到 FIN 时丢弃残帧，先排空此前请求的回复
     std::atomic<bool> closed{false};      // 也供发起 post 的磁盘线程读取
     bool receiving = false;               // 网络线程上当前存在一笔接收
     bool sending = false;                 // 网络线程上当前存在一笔发送
@@ -50,7 +50,7 @@ private:
 
 class NetworkPort {
 public:
-    using Accepted = std::function<void(std::shared_ptr<NetworkConnection>)>;
+    using AcceptCb = std::function<void(std::shared_ptr<NetworkConnection>)>;
 
     NetworkPort() = default;
     ~NetworkPort();
@@ -58,7 +58,7 @@ public:
     NetworkPort& operator=(const NetworkPort&) = delete;
 
     // listener 已绑定并 listen；调用方在网络线程外 start/stop。
-    void start(Socket listener, Accepted accepted);
+    void start(Socket listener, AcceptCb accepted);
     void stop();
 
 private:

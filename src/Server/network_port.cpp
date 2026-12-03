@@ -21,14 +21,14 @@ void closeSocket(Socket& socket) {
 
 class NetworkRuntime : public std::enable_shared_from_this<NetworkRuntime> {
 public:
-    NetworkRuntime(Socket listener, NetworkPort::Accepted accepted);
+    NetworkRuntime(Socket listener, NetworkPort::AcceptCb accepted);
     void run(std::promise<void> ready);
     void stop();
 
-    bool post(const std::shared_ptr<NetworkConnection>& connection, NetworkConnection::Task callback);
+    bool post(const std::shared_ptr<NetworkConnection>& connection, NetworkConnection::TaskCb callback);
     void receive(const std::shared_ptr<NetworkConnection>& connection, size_t length,
-                 NetworkConnection::Received received);
-    void send(const std::shared_ptr<NetworkConnection>& connection, Bytes bytes, NetworkConnection::Task sent);
+                 NetworkConnection::ReceiveCb received);
+    void send(const std::shared_ptr<NetworkConnection>& connection, Bytes bytes, NetworkConnection::TaskCb sent);
     void remove(SOCKET socket) { connections.erase(socket); }
 
 private:
@@ -48,8 +48,8 @@ private:
         Bytes buffer;                                    // 内核收发期间地址固定
         size_t offset = 0;                               // 此次完整收发已处理的字节数
         DWORD flags = 0;                                 // WSARecv 的输入输出标志
-        NetworkConnection::Received received;             // 收齐后移交缓冲区
-        NetworkConnection::Task task;                     // 发送完成回调或磁盘端投递的网络任务
+        NetworkConnection::ReceiveCb received;            // 收齐后移交缓冲区
+        NetworkConnection::TaskCb task;                   // 发送完成回调或磁盘端投递的网络任务
     };
 
     void postAccept();
@@ -62,7 +62,7 @@ private:
     Handle port;                                                 // 网络专用完成端口
     Socket listener;                                             // 监听 socket
     LPFN_ACCEPTEX acceptEx = nullptr;                             // 当前 Winsock 提供程序的 AcceptEx
-    NetworkPort::Accepted accepted;                               // 新连接的协议入口
+    NetworkPort::AcceptCb accepted;                               // 新连接的协议入口
     std::map<SOCKET, std::shared_ptr<NetworkConnection>> connections; // 仅网络线程读写
     std::mutex postMutex;                                        // 原子协调外部 post 和 stop
     std::atomic<bool> stopping{false};                            // 禁止新外部任务进入
@@ -71,7 +71,7 @@ private:
     bool closing = false;                                        // 网络线程已取消活跃 socket
 };
 
-NetworkRuntime::NetworkRuntime(Socket socket, NetworkPort::Accepted callback)
+NetworkRuntime::NetworkRuntime(Socket socket, NetworkPort::AcceptCb callback)
     : port(CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 1)),
       listener(std::move(socket)), accepted(std::move(callback)) {
     if (!port.value) throwLastWin32Error("create network completion port");
@@ -103,7 +103,7 @@ void NetworkRuntime::postAccept() {
     op.release(); // 完成包持有操作，包括 API 同步返回成功的情况
 }
 
-bool NetworkRuntime::post(const std::shared_ptr<NetworkConnection>& conn, NetworkConnection::Task callback) {
+bool NetworkRuntime::post(const std::shared_ptr<NetworkConnection>& conn, NetworkConnection::TaskCb callback) {
     auto op = std::make_unique<Operation>(Kind::task, conn);
     op->task = std::move(callback);
     std::lock_guard<std::mutex> guard(postMutex);
@@ -123,7 +123,7 @@ void NetworkRuntime::stop() {
 }
 
 void NetworkRuntime::receive(const std::shared_ptr<NetworkConnection>& conn, size_t length,
-                             NetworkConnection::Received received) {
+                             NetworkConnection::ReceiveCb received) {
     if (conn->receiving) throw std::logic_error("another receive is pending");
     if (!length) { received({}); return; }
     auto op = std::make_unique<Operation>(Kind::receive, conn);
@@ -134,7 +134,7 @@ void NetworkRuntime::receive(const std::shared_ptr<NetworkConnection>& conn, siz
 }
 
 void NetworkRuntime::send(const std::shared_ptr<NetworkConnection>& conn, Bytes bytes,
-                          NetworkConnection::Task sent) {
+                          NetworkConnection::TaskCb sent) {
     if (conn->sending) throw std::logic_error("another send is pending");
     if (bytes.empty()) { if (sent) sent(); return; }
     auto op = std::make_unique<Operation>(Kind::send, conn);
@@ -287,27 +287,27 @@ NetworkConnection::NetworkConnection(std::weak_ptr<NetworkRuntime> owner, Socket
     : runtime(std::move(owner)), socket(std::move(socket)), address(peer),
       handshakeDeadline(GetTickCount64() + handshakeTimeout) {}
 
-void NetworkConnection::recvExact(size_t length, Received callback) {
+void NetworkConnection::recvExact(size_t length, ReceiveCb callback) {
     if (closed) return;
     if (auto owner = runtime.lock()) owner->receive(shared_from_this(), length, std::move(callback));
 }
 
-void NetworkConnection::sendAll(Bytes bytes, Task callback) {
+void NetworkConnection::sendAll(Bytes bytes, TaskCb callback) {
     if (closed) return;
     if (auto owner = runtime.lock()) owner->send(shared_from_this(), std::move(bytes), std::move(callback));
 }
 
-bool NetworkConnection::post(Task callback) {
+bool NetworkConnection::post(TaskCb callback) {
     auto owner = runtime.lock();
     return owner && owner->post(shared_from_this(), std::move(callback));
 }
 
-void NetworkConnection::onClose(Task callback) {
+void NetworkConnection::onClose(TaskCb callback) {
     if (closed) { callback(); return; }
     closedCallback = std::move(callback);
 }
 
-void NetworkConnection::onReadEof(Task callback) { readEofCallback = std::move(callback); }
+void NetworkConnection::onReadEof(TaskCb callback) { readEofCallback = std::move(callback); }
 void NetworkConnection::handshakeComplete() { handshakeDeadline = 0; }
 
 void NetworkConnection::close() {
@@ -327,7 +327,7 @@ void NetworkConnection::close() {
 // NetworkPort  |  启动和停止网络线程
 // ============================================================================
 
-void NetworkPort::start(Socket listener, Accepted accepted) {
+void NetworkPort::start(Socket listener, AcceptCb accepted) {
     if (runtime) throw std::logic_error("network port already started");
     auto owner = std::make_shared<NetworkRuntime>(std::move(listener), std::move(accepted));
     std::promise<void> ready;

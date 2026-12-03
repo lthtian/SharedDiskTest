@@ -23,11 +23,11 @@ struct FreePages {
 }
 
 // ============================================================================
-// DiskPort::Impl  |  运行磁盘完成线程，等待在途 I/O 结束
+// DiskPortImpl  |  运行磁盘完成线程，等待在途 I/O 结束
 // ============================================================================
 
-struct DiskPort::Impl {
-    Impl()
+struct DiskPortImpl {
+    DiskPortImpl()
         : port(CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 0)) {
         if (!port.value) throwLastWin32Error("create disk completion port");
         try {
@@ -38,7 +38,7 @@ struct DiskPort::Impl {
         }
     }
 
-    ~Impl() { stopWorkers(); }
+    ~DiskPortImpl() { stopWorkers(); }
 
     void drain() {
         std::unique_lock<std::mutex> lock(mutex);
@@ -93,7 +93,7 @@ private:
 // DiskPort  |  关联文件句柄，投递磁盘 I/O 和后台任务
 // ============================================================================
 
-DiskPort::DiskPort() : impl(std::make_unique<Impl>()) {}
+DiskPort::DiskPort() : impl(std::make_unique<DiskPortImpl>()) {}
 DiskPort::~DiskPort() {
     // 先在 impl 成员完整有效期间排空：在途任务可能通过本 DiskPort 继续投递后继操作。
     impl->drain();
@@ -112,7 +112,7 @@ void DiskPort::post(std::function<void()> task) {
 
 void DiskPort::runBlocking(std::function<void()> task) {
     struct BlockingTask {
-        Impl* impl;
+        DiskPortImpl* impl;
         std::function<void()> run;
 
         static void CALLBACK invoke(PTP_CALLBACK_INSTANCE instance, void* context) {
@@ -179,10 +179,10 @@ public:
     void begin() { advance(ERROR_SUCCESS, &VolumeIo::startRequest); }
 
 private:
-    using Next = void (VolumeIo::*)();
+    using NextCb = void (VolumeIo::*)();
     enum class WritePhase { preparing, writingData, writingIndex, restoring };
 
-    void advance(DWORD error, Next next) {
+    void advance(DWORD error, NextCb next) {
         try {
             if (error) throwWin32Error(error, "disk completion");
             (this->*next)();
@@ -248,7 +248,7 @@ private:
         }
     }
 
-    void file(bool write, HANDLE handle, uint64_t offset, void* buffer, DWORD length, Next next) {
+    void file(bool write, HANDLE handle, uint64_t offset, void* buffer, DWORD length, NextCb next) {
         auto self = shared_from_this();
         port.transfer(write, handle, offset, buffer, length,
                       [self, next](DWORD error) { self->advance(error, next); });
@@ -256,7 +256,7 @@ private:
 
     // FlushFileBuffers、EOF 元数据及无句柄测试源由系统线程池处理。
     // 把操作结果投回磁盘完成端口，沿同一请求的状态继续推进。
-    void background(std::function<void()> work, Next next) {
+    void background(std::function<void()> work, NextCb next) {
         auto self = shared_from_this();
         port.runBlocking([self, work = std::move(work), next] {
             DWORD error = ERROR_SUCCESS;
