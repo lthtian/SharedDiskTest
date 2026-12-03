@@ -34,6 +34,10 @@ ExportOption parseExport(uint32_t option, const Bytes& body) {
     return result;
 }
 
+// ============================================================================
+// NbdSession  |  处理一条连接的 NBD 握手、请求与回复
+// ============================================================================
+
 // 握手、接收进度、调度与回包状态均在连接的网络回调中推进。
 class NbdSession : public std::enable_shared_from_this<NbdSession> {
 public:
@@ -320,6 +324,10 @@ private:
     const char* writeback = "retained";                       // 会话结束时的回写状态。
 };
 } // namespace
+
+// ============================================================================
+// NbdServer  |  管理网络端口、磁盘端口和新连接的会话入口
+// ============================================================================
 
 struct NbdServer::State {
     State(Socket listener, std::shared_ptr<Exports> exports) {

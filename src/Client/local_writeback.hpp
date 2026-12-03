@@ -9,10 +9,15 @@
 #include <optional>
 #include <vector>
 
-// 每个挂盘会话独占一份回写，由 MappingSession 串行分派请求。
+// ============================================================================
+// LocalWriteback  |  管理客户机内存中的回写扇区与容量
+// ============================================================================
+
+// 每个挂盘会话独占一份回写。同一时刻允许多个读，写准备和提交独占回写。
 class LocalWriteback {
 public:
     static constexpr uint32_t sectorSize = 512;
+    class Transfer;
 
     explicit LocalWriteback(uint64_t byteLimit) : sectorLimit(byteLimit / sectorSize) {}
 
@@ -21,51 +26,9 @@ public:
     size_t groupCount() const { return groups.size(); }
 
     uint32_t read(RemoteDisk& disk, uint64_t first, uint32_t count, uint8_t* data,
-                  uint32_t& localBytes) const {
-        RequestMask local;
-        visitGroups(first, count, [&](uint64_t id, uint32_t pos, uint32_t offset, uint32_t length) {
-            auto it = groups.find(id);
-            if (it != groups.end())
-                it->second.read(pos, length, data, offset, local);
-        });
-        return transferRemote(disk, nbd::read, first, count, data, local, localBytes);
-    }
-
+                  uint32_t& localBytes) const;
     uint32_t write(RemoteDisk& disk, uint64_t first, uint32_t count, uint8_t* data,
-                   uint32_t& localBytes) {
-        localBytes = 0;
-        RequestMask local;
-        std::optional<GroupMap> newGroups;
-        uint64_t available = sectorLimit - usedSectors;
-        try {
-            // 新组先单独持有。已有组只预留空间，此时读取仍能看到原来的数据。
-            visitGroups(first, count, [&](uint64_t id, uint32_t pos, uint32_t offset, uint32_t length) {
-                auto it = groups.find(id);
-                if (it != groups.end()) {
-                    it->second.prepareWrite(pos, length, offset, available, local);
-                } else if (available) {
-                    if (!newGroups) newGroups.emplace();
-                    auto added = newGroups->try_emplace(newGroups->end(), id);
-                    added->second.prepareWrite(pos, length, offset, available, local);
-                }
-            });
-        } catch (const std::bad_alloc&) {
-            return 12; // NBD ENOMEM
-        }
-
-        const auto error = transferRemote(disk, nbd::write, first, count, data, local, localBytes);
-        if (error) return error;
-
-        // 所有远端写成功后才发布本地数据和额度。提交所需的节点和数据空间均已备齐。
-        if (newGroups) groups.merge(*newGroups);
-        visitGroups(first, count, [&](uint64_t id, uint32_t pos, uint32_t offset, uint32_t length) {
-            auto it = groups.find(id);
-            if (it != groups.end())
-                it->second.commitWrite(pos, length, data, offset, local);
-        });
-        usedSectors = sectorLimit - available;
-        return 0;
-    }
+                   uint32_t& localBytes);
 
 private:
     static constexpr uint32_t groupSize = 128; // 一组覆盖 64 KiB 的虚拟盘地址。
@@ -146,29 +109,116 @@ private:
         }
     }
 
-    // 只转发本笔请求中连续的远端扇区。即使跨越组边界也合成一个 NBD 请求。
-    static uint32_t transferRemote(RemoteDisk& disk, uint16_t op, uint64_t first, uint32_t count,
-                                   uint8_t* data, const RequestMask& local, uint32_t& localBytes) {
-        localBytes = 0;
-        uint32_t remoteSectors = 0;
-        uint32_t i = 0;
-        while (i < count) {
-            if (local[i]) {
-                ++i;
-                continue;
-            }
-            const uint32_t start = i;
-            while (i < count && !local[i]) ++i;
-            const auto error = disk.request(op, (first + start) * sectorSize,
-                                            data + start * sectorSize, (i - start) * sectorSize);
-            if (error) return error;
-            remoteSectors += i - start;
-        }
-        localBytes = (count - remoteSectors) * sectorSize;
-        return 0;
-    }
-
     const uint64_t sectorLimit; // 按有效数据容量折算的扇区数上限。
     uint64_t usedSectors = 0;   // 所有组已提交的不同扇区总数。
     GroupMap groups;            // 组号到本次挂盘私有回写数据的映射。
 };
+
+// ============================================================================
+// LocalWriteback::Transfer  |  将单笔请求拆成本地与远端区间
+// ============================================================================
+
+// 保留一笔请求的扇区选择和待提交数据，跨多个网络回复时仍可继续。
+class LocalWriteback::Transfer {
+public:
+    struct RemoteRange {
+        uint64_t offset;
+        uint8_t* data;
+        uint32_t length;
+    };
+
+    Transfer(uint64_t first, uint32_t count, uint8_t* data)
+        : first(first), count(count), data(data) {}
+
+    void prepareRead(const LocalWriteback& overlay) {
+        visitGroups(first, count, [&](uint64_t id, uint32_t pos, uint32_t offset, uint32_t length) {
+            auto it = overlay.groups.find(id);
+            if (it != overlay.groups.end())
+                it->second.read(pos, length, data, offset, local);
+        });
+    }
+
+    uint32_t prepareWrite(LocalWriteback& overlay) {
+        available = overlay.sectorLimit - overlay.usedSectors;
+        try {
+            visitGroups(first, count, [&](uint64_t id, uint32_t pos, uint32_t offset, uint32_t length) {
+                auto it = overlay.groups.find(id);
+                if (it != overlay.groups.end()) {
+                    it->second.prepareWrite(pos, length, offset, available, local);
+                } else if (available) {
+                    if (!newGroups) newGroups.emplace();
+                    auto added = newGroups->try_emplace(newGroups->end(), id);
+                    added->second.prepareWrite(pos, length, offset, available, local);
+                }
+            });
+        } catch (const std::bad_alloc&) {
+            return 12; // NBD ENOMEM
+        }
+        return 0;
+    }
+
+    std::optional<RemoteRange> nextRemote() {
+        while (cursor < count && local[cursor]) ++cursor;
+        if (cursor == count) return {};
+        const uint32_t start = cursor;
+        while (cursor < count && !local[cursor]) ++cursor;
+        return RemoteRange{(first + start) * sectorSize, data + start * sectorSize,
+                           (cursor - start) * sectorSize};
+    }
+
+    void commitWrite(LocalWriteback& overlay) {
+        // 全部远端区间成功后才发布本地修改，提交所需的内存已经预留。
+        if (newGroups) overlay.groups.merge(*newGroups);
+        visitGroups(first, count, [&](uint64_t id, uint32_t pos, uint32_t offset, uint32_t length) {
+            auto it = overlay.groups.find(id);
+            if (it != overlay.groups.end())
+                it->second.commitWrite(pos, length, data, offset, local);
+        });
+        overlay.usedSectors = overlay.sectorLimit - available;
+    }
+
+    uint32_t localBytes() const { return static_cast<uint32_t>(local.count()) * sectorSize; }
+
+    uint32_t transferRemote(RemoteDisk& disk, uint16_t op) {
+        while (auto range = nextRemote()) {
+            const auto error = disk.request(op, range->offset, range->data, range->length);
+            if (error) return error;
+        }
+        return 0;
+    }
+
+private:
+    uint64_t first;                    // 虚拟盘起始扇区。
+    uint32_t count;                    // 本请求的总扇区数。
+    uint8_t* data;                     // 调用方持有的整笔数据。
+    RequestMask local;                 // 已选定在客户端处理的扇区。
+    uint32_t cursor = 0;               // 下一个待检查的远端区间。
+    uint64_t available = 0;            // 待提交写入之后的剩余额度。
+    std::optional<GroupMap> newGroups; // 写成功前暂存的新组。
+};
+
+// ============================================================================
+// LocalWriteback  |  同步读写入口
+// ============================================================================
+
+inline uint32_t LocalWriteback::read(RemoteDisk& disk, uint64_t first, uint32_t count, uint8_t* data,
+                                     uint32_t& localBytes) const {
+    Transfer transfer(first, count, data);
+    transfer.prepareRead(*this);
+    const auto error = transfer.transferRemote(disk, nbd::read);
+    localBytes = error ? 0 : transfer.localBytes();
+    return error;
+}
+
+inline uint32_t LocalWriteback::write(RemoteDisk& disk, uint64_t first, uint32_t count, uint8_t* data,
+                                      uint32_t& localBytes) {
+    localBytes = 0;
+    Transfer transfer(first, count, data);
+    auto error = transfer.prepareWrite(*this);
+    if (error) return error;
+    error = transfer.transferRemote(disk, nbd::write);
+    if (error) return error;
+    transfer.commitWrite(*this);
+    localBytes = transfer.localBytes();
+    return 0;
+}

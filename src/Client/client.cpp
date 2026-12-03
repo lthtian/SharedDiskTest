@@ -1,4 +1,5 @@
 #include "mapping.hpp"
+#include "mapping_io.hpp"
 #include "dispatch.hpp"
 #include <charconv>
 #include <limits>
@@ -50,7 +51,8 @@ public:
 
     void ioctl(void* in, DWORD inBytes, void* out = nullptr, DWORD outBytes = 0) {
         OVERLAPPED pending{};
-        pending.hEvent = done.value;
+        // 管理命令同步等待自己的事件，即使设备已关联 IOCP，也不发布这个栈上操作的完成包。
+        pending.hEvent = reinterpret_cast<HANDLE>(reinterpret_cast<ULONG_PTR>(done.value) | 1);
         if (!ResetEvent(done.value)) {
             throwLastWin32Error("reset event");
         }
@@ -61,7 +63,8 @@ public:
             if (error != ERROR_IO_PENDING) {
                 throwWin32Error(error, "WNBD IOCTL");
             }
-            if (!GetOverlappedResult(handle.value, &pending, &count, TRUE)) {
+            if (WaitForSingleObject(done.value, INFINITE) != WAIT_OBJECT_0 ||
+                !GetOverlappedResult(handle.value, &pending, &count, FALSE)) {
                 throwLastWin32Error("WNBD completion");
             }
         }
@@ -69,6 +72,8 @@ public:
             throw std::runtime_error("short WNBD control reply");
         }
     }
+
+    HANDLE nativeHandle() const { return handle.value; }
 
 private:
     Handle handle{openAdapter()};
@@ -89,19 +94,19 @@ static void removeMapping(Adapter& adapter, const std::string& name) {
     adapter.ioctl(&remove, sizeof(remove));
 }
 
-static bool mappingGone(int error) {
-    return error == ERROR_INVALID_HANDLE || error == ERROR_FILE_NOT_FOUND ||
-           error == ERROR_DEVICE_NOT_CONNECTED || error == ERROR_DEV_NOT_EXIST;
-}
-
-void unmap(const std::string& name, DWORD expectedPid, Removal mode) {
-    LOG >> "unmap requested disk=" >> name;
-    Adapter adapter;
+static WNBD_CONNECTION_INFO queryMapping(Adapter& adapter, const std::string& name) {
     WNBD_IOCTL_SHOW_COMMAND show{};
     show.IoControlCode = IOCTL_WNBD_SHOW;
     strcpy_s(show.InstanceName, name.c_str());
     WNBD_CONNECTION_INFO info{};
     adapter.ioctl(&show, sizeof(show), &info, sizeof(info));
+    return info;
+}
+
+void unmap(const std::string& name, DWORD expectedPid, Removal mode) {
+    LOG >> "unmap requested disk=" >> name;
+    Adapter adapter;
+    auto info = queryMapping(adapter, name);
     const auto& props = info.Properties;
     if (!matchesMapping(props, name, expectedPid)) {
         LOG.error() >> "unmap refused disk=" >> name >> " reported_disk=" >> props.InstanceName
@@ -150,72 +155,27 @@ void runMapping(MappingSession& session, const std::string& name, HANDLE ready) 
     props.Flags.FlushSupported = remote.supportsFlush();
 
     WNBD_CONNECTION_INFO info{};
-    Bytes data(nbd::maxIo);
     adapter.ioctl(&create, sizeof(create), &info, sizeof(info));
-    if (ready) SetEvent(ready);
-
     LOG >> "mapped " >> name >> " connection=" >> info.ConnectionId >> " owner_pid=" >> info.Properties.Pid
         >> " sector_size=512 bytes=" >> remote.size() >> " read_only=" >> static_cast<bool>(props.Flags.ReadOnly);
-    try {
-        for (;;) {
-            WNBD_IOCTL_FETCH_REQ_COMMAND fetch{};
-            // 向驱动取下一笔磁盘请求，写操作的数据也会一起放进 data 缓冲区。
-            fetch.IoControlCode = IOCTL_WNBD_FETCH_REQ;
-            fetch.ConnectionId = info.ConnectionId;
-            fetch.DataBuffer = data.data();
-            fetch.DataBufferSize = static_cast<uint32_t>(data.size());
-            try {
-                adapter.ioctl(&fetch, sizeof(fetch), &fetch, sizeof(fetch));
-            } catch (const std::system_error& e) {
-                // Safe PnP removal can complete before the next FETCH enters the driver.
-                auto code = e.code().value();
-                if (mappingGone(code) || (session.shuttingDown() && code == ERROR_NOT_FOUND)) break;
-                throw;
-            }
-            if (fetch.Request.RequestType == WnbdReqTypeDisconnect) {
-                LOG >> "driver disconnected disk=" >> name;
-                break;
-            }
-            // Device removal can wake FETCH with no request to acknowledge.
-            if (fetch.Request.RequestType == WnbdReqTypeUnknown && !fetch.Request.RequestHandle) {
-                if (session.shuttingDown()) break;
-                continue;
-            }
-
-            WNBD_IOCTL_SEND_RSP_COMMAND send{};
-            send.IoControlCode = IOCTL_WNBD_SEND_RSP;
-            send.ConnectionId = info.ConnectionId;
-            if (fetch.Request.RequestType != WnbdReqTypeFlush)
-                LOG.trace() >> "driver request disk=" >> name >> " type=" >> static_cast<unsigned>(fetch.Request.RequestType)
-                            >> " handle=" >> fetch.Request.RequestHandle;
-            // 用原请求句柄向驱动回报本地或远端 I/O 的结果，读成功时还要交回数据。
-            send.DataBufferSize = session.forward(fetch.Request, data.data(), data.size(), send.Response);
-            if (send.Response.Status.ASC == 0x3a && session.shuttingDown()) {
-                LOG.trace() >> "request rejected during shutdown disk=" >> name >> " handle=" >> fetch.Request.RequestHandle;
-            } else if (send.Response.Status.ScsiStatus) {
-                LOG.error() >> "driver I/O failed disk=" >> name >> " handle=" >> fetch.Request.RequestHandle
-                            >> " scsi_status=" >> static_cast<unsigned>(send.Response.Status.ScsiStatus);
-            }
-            send.DataBuffer = send.DataBufferSize ? data.data() : nullptr;
-            try {
-                adapter.ioctl(&send, sizeof(send));
-            } catch (const std::system_error& e) {
-                // Local disconnect can retire a request before its WNBD reply arrives.
-                const auto code = e.code().value();
-                if (session.shuttingDown() && (mappingGone(code) || code == ERROR_NOT_FOUND)) break;
-                throw;
-            }
+    bool removed = false;
+    const auto removeOnFailure = [&] {
+        if (removed || session.shuttingDown()) return; // 预关机线程先通知服务端，再移除设备。
+        try {
+            const auto current = queryMapping(adapter, name);
+            if (matchesMapping(current.Properties, name, GetCurrentProcessId()))
+                removeMapping(adapter, name);
+        } catch (const std::system_error& e) {
+            if (e.code().value() != ERROR_FILE_NOT_FOUND) throw;
         }
+        removed = true;
+    };
+    try {
+        runMappingIo(session, adapter.nativeHandle(), info.ConnectionId, ready, removeOnFailure);
         LOG >> "disk I/O ended disk=" >> name;
     } catch (...) {
-        if (session.shuttingDown()) throw; // The service owns local removal during shutdown.
-        // Network failure: stop advertising a disk whose backing store is unreachable.
-        try {
-            removeMapping(adapter, name);
-            LOG >> "removed mapping after I/O failure disk=" >> name;
-        } catch (...) {
-            LOG.error() >> "could not remove mapping after I/O failure disk=" >> name;
-        }
+        try { removeOnFailure(); }
+        catch (const std::exception& e) { LOG.error() >> "could not remove mapping: " >> e.what(); }
         throw;
     }
 }

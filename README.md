@@ -9,7 +9,7 @@
 | VS 项目 | 生成的程序 | 适合在哪里下断点 |
 |---|---|---|
 | Server | `mini-server.exe` | [NbdSession](src/Server/nbd_server.cpp) 调度连接请求，[VolumeIo](src/Server/disk_port.cpp) 推进每笔磁盘读写 |
-| Client | `mini-client.exe` | [客户端分派](src/Client/dispatch.hpp) 将 Windows 的扇区号和扇区数转换为字节偏移和长度 |
+| Client | `mini-client.exe` | [设备完成处理](src/Client/mapping_io.cpp) 接收驱动请求，[异步分派](src/Client/async_dispatch.hpp) 决定哪些扇区走本地回写或网络 |
 | Driver | `wnbd.sys` | [SCSI 命令分派](src/Driver/driver/io_opcode.h) 和 [向客户端交付 I/O](src/Driver/driver/wnbd_dispatch.c) |
 | IoTests | `io-test.exe` | [GoogleTest 回环测试](tests/volume_test.cpp) 通过 TCP 验证两个源 IP 各自读回的字节 |
 
@@ -47,7 +47,7 @@ sc.exe create SharedDiskTestClient binPath= "\"%CD%\mini-client.exe\" service 19
 sc.exe start SharedDiskTestClient
 ```
 
-普通客户机收到 Windows 关机或重启预通知后，停止转发新的磁盘请求。如果已有一笔网络 I/O 在途，客户端先收完它的回复，再通过同一条连接发送 `FINISH_SESSION`（`0xf101`）。服务端随即删除该 IP 与源卷的两个回写文件并应答，日志记录 `reason=clean_finish writeback=deleted`。客户端随后断开本地 WNBD 映射。预通知之后到达的磁盘请求在本地按设备已断开处理。
+普通客户机收到 Windows 关机或重启预通知后，停止转发新的磁盘请求。客户端先收齐在途请求的回复，再通过同一条连接发送 `FINISH_SESSION`（`0xf101`）。服务端随即删除该 IP 与源卷的两个回写文件并应答，日志记录 `reason=clean_finish writeback=deleted`。客户端随后断开本地 WNBD 映射。预通知之后到达的磁盘请求在本地按设备已断开处理。
 
 断线和手动停止服务保留回写。关机时客户端最多等在途网络交换 5 秒，超时就断开连接，服务端保留回写。如果结束通知已经发出但应答丢失，以服务端日志为准。在本次服务端运行期间，使用相同 IP 和导出名重新挂载会接回保留的视图。服务端重新启动后的恢复不在第一阶段范围内，遇到已有同名文件时会拒绝新建，保留现有文件供检查。
 
@@ -65,11 +65,12 @@ mini-client.exe map 192.168.234.1 11809 F --local-writeback-mib 64
 
 磁盘级 `FLUSH` 只刷新服务端已收到的写入，本地修改保留到当前映射结束。服务模式下正常关机或重启会通过 `FINISH_SESSION` 清理服务端回写。要在 VM 验证显式 FUA（强制持久化写入）的拒绝行为，需要加载本版本的已签名驱动。旧版本会在交付写请求前清除 FUA 标志。
 
-## 第四阶段服务端 IOCP
+## 第四阶段服务端与客户端 IOCP
 
 - 网络端口接收 `AcceptEx`、`WSARecv` 和 `WSASend` 的完成通知。每条连接按完整报文解析，提交 A1 的磁盘读后立即接收 A2。
 - 磁盘端口处理基础卷和回写文件的重叠读写。同一连接的连续读允许同时在途。写、刷盘和结束会话等前序磁盘操作完成后独占该视图，再放行后续请求。同步刷盘在后台线程执行。
-- 每条连接最多保留 8 笔已完整接收、尚未发完回复的请求。完整回复依次发送，携带各自的 NBD 请求编号。日常客户端仍逐笔发送。同连接多笔在途由 `VolumeTest.OverlapsReadsOnOneConnectionAndOrdersWriteAndFlush` 直接发送 NBD 报文验证。
+- 服务端每条连接最多保留 8 笔已接收、尚未发完回复的请求。每个完整回复携带对应的 NBD 请求编号。
+- 客户端每个映射盘使用一条 TCP 连接、一个完成端口和 8 个请求槽位。取请求线程按序提交 `FETCH_REQ`，完成线程处理设备与网络通知。A1 等待回复期间可以发出 A2，收到回复后按 NBD 编号找回缓冲区，再用原 `RequestHandle` 向驱动提交 `SEND_RSP`。本地回写仍等远端区间成功后才提交本地修改。
 
 ## 日志
 

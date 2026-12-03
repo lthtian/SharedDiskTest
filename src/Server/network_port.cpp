@@ -15,6 +15,10 @@ void closeSocket(Socket& socket) {
 }
 }
 
+// ============================================================================
+// NetworkRuntime  |  投递网络 I/O，处理完成通知
+// ============================================================================
+
 class NetworkRuntime : public std::enable_shared_from_this<NetworkRuntime> {
 public:
     NetworkRuntime(Socket listener, NetworkPort::Accepted accepted);
@@ -275,6 +279,10 @@ void NetworkRuntime::run(std::promise<void> ready) {
     }
 }
 
+// ============================================================================
+// NetworkConnection  |  管理单条连接的收发与关闭
+// ============================================================================
+
 NetworkConnection::NetworkConnection(std::weak_ptr<NetworkRuntime> owner, Socket socket, const sockaddr_in& peer)
     : runtime(std::move(owner)), socket(std::move(socket)), address(peer),
       handshakeDeadline(GetTickCount64() + handshakeTimeout) {}
@@ -314,6 +322,10 @@ void NetworkConnection::close() {
         catch (const std::exception& e) { LOG.error() >> "close callback: " >> e.what(); }
     }
 }
+
+// ============================================================================
+// NetworkPort  |  启动和停止网络线程
+// ============================================================================
 
 void NetworkPort::start(Socket listener, Accepted accepted) {
     if (runtime) throw std::logic_error("network port already started");

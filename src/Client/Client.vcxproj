@@ -38,8 +38,13 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="client.cpp" />
+    <ClCompile Include="mapping_io.cpp" />
+    <ClCompile Include="nbd_transport.cpp" />
     <ClCompile Include="service.cpp" />
     <ClInclude Include="mapping.hpp" />
+    <ClInclude Include="mapping_io.hpp" />
+    <ClInclude Include="async_dispatch.hpp" />
+    <ClInclude Include="nbd_transport.hpp" />
     <ClInclude Include="dispatch.hpp" />
     <ClInclude Include="local_writeback.hpp" />
     <ClInclude Include="..\Common\net.hpp" />

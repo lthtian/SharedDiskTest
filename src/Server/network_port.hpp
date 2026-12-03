@@ -7,6 +7,10 @@
 
 class NetworkRuntime;
 
+// ============================================================================
+// NetworkConnection  |  管理单条连接的收发与关闭
+// ============================================================================
+
 class NetworkConnection : public std::enable_shared_from_this<NetworkConnection> {
 public:
     using Received = std::function<void(Bytes)>;
@@ -39,6 +43,10 @@ private:
     bool sending = false;                 // 网络线程上当前存在一笔发送
     ULONGLONG handshakeDeadline = 0;       // 握手逾期时间，零表示已完成握手
 };
+
+// ============================================================================
+// NetworkPort  |  启动和停止网络线程
+// ============================================================================
 
 class NetworkPort {
 public:

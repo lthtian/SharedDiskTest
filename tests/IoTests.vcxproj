@@ -46,6 +46,8 @@
   </ItemDefinitionGroup>
   <ItemGroup>
     <ClCompile Include="io_test.cpp" />
+    <ClCompile Include="client_iocp_test.cpp" />
+    <ClCompile Include="..\src\Client\nbd_transport.cpp" />
     <ClCompile Include="volume_test.cpp" />
     <ClCompile Include="disk_port_test.cpp" />
     <ClCompile Include="nbd_queue_test.cpp" />

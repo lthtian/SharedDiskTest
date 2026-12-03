@@ -84,8 +84,7 @@ inline uint32_t dispatchWnbdRequest(RemoteDisk& disk, const WNBD_IO_REQUEST& req
     return readBytes;
 }
 
-// 每次完整的磁盘请求独占会话，本地提交、远端区间和后续 FLUSH 保持有序。
-// 等待驱动交付新请求时不占锁，服务线程此时可以发送 FINISH_SESSION。
+// 正常读写占用连接期间，预关机线程等候；连接排空后才发送 FINISH_SESSION。
 class MappingSession {
 public:
     explicit MappingSession(RemoteDisk& remote, HANDLE event = nullptr, uint64_t localWritebackBytes = 0)
@@ -97,6 +96,23 @@ public:
     }
 
     const RemoteDisk& remoteDisk() const { return disk; }
+    LocalWriteback& localWriteback() { return local; }
+
+    // 完成线程在第一笔请求开始时占用连接，最后一笔网络回复处理完再交给预关机线程。
+    std::unique_lock<std::timed_mutex> beginAsyncBatch() {
+        if (shuttingDown()) return {};
+        std::unique_lock<std::timed_mutex> guard(wire);
+        if (shuttingDown()) return {};
+        inSync = false;
+        return guard;
+    }
+
+    void endAsyncBatch(std::unique_lock<std::timed_mutex>& guard, bool complete) {
+        if (guard.owns_lock()) {
+            inSync = complete;
+            guard.unlock();
+        }
+    }
 
     bool shuttingDown() const {
         return preshutdown && WaitForSingleObject(preshutdown, 0) == WAIT_OBJECT_0;
@@ -148,8 +164,8 @@ public:
 
 private:
     HANDLE preshutdown;     // 服务模式下的 Windows 预关机事件。
-    std::timed_mutex wire;  // 串行处理磁盘请求与会话结束通知。
-    bool inSync = true;     // 上一笔请求是否已完整处理并收齐网络回复。
+    std::timed_mutex wire;  // 避免结束通知和仍在进行的网络交换交错。
+    bool inSync = true;     // 所有在途 NBD 请求均已收齐回复。
     RemoteDisk& disk;       // 当前映射对应的服务端连接。
     LocalWriteback local;   // 随当前映射释放的本地回写。
 };

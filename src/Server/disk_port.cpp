@@ -22,8 +22,13 @@ struct FreePages {
 };
 }
 
+// ============================================================================
+// DiskPort::Impl  |  运行磁盘完成线程，等待在途 I/O 结束
+// ============================================================================
+
 struct DiskPort::Impl {
-    Impl() {
+    Impl()
+        : port(CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 0)) {
         if (!port.value) throwLastWin32Error("create disk completion port");
         try {
             for (unsigned i = 0; i != 2; ++i) workers.emplace_back([this] { run(); });
@@ -77,12 +82,16 @@ struct DiskPort::Impl {
 
 private:
     friend class DiskPort;
-    Handle port{CreateIoCompletionPort(INVALID_HANDLE_VALUE, nullptr, 0, 0)}; // 文件及手动投递共用的磁盘端口。
+    Handle port;                        // 文件 I/O 与手动投递任务共用的磁盘完成端口。
     std::vector<std::thread> workers;   // 排空完成包的线程。
     std::mutex mutex;                   // 保护在途计数及排空通知。
     std::condition_variable drained;    // 最后一项工作结束时唤醒析构线程。
     size_t outstanding = 0;             // 包括同步后台任务及其后继操作。
 };
+
+// ============================================================================
+// DiskPort  |  关联文件句柄，投递磁盘 I/O 和后台任务
+// ============================================================================
 
 DiskPort::DiskPort() : impl(std::make_unique<Impl>()) {}
 DiskPort::~DiskPort() {
@@ -153,6 +162,10 @@ void DiskPort::transfer(bool write, HANDLE file, uint64_t offset, void* data, DW
     impl->ended();
     throwWin32Error(error, write ? "submit disk write" : "submit disk read");
 }
+
+// ============================================================================
+// VolumeIo  |  推进单笔虚拟盘请求的读写与刷盘
+// ============================================================================
 
 // 每笔 NBD 请求独立保留数据、位置和后继步骤。同一请求的子操作依次提交，
 // 不同读请求有各自的 OVERLAPPED，可以同时访问同一文件的不同位置。
@@ -413,6 +426,10 @@ private:
     DWORD indexBytes = 0;                   // 当前要写入和截尾的 RPI 字节数。
     bool restoreIndex = false;              // 回滚时是否需要恢复 RPI 内容。
 };
+
+// ============================================================================
+// DiskPort::submit  |  将虚拟盘请求放入磁盘完成队列
+// ============================================================================
 
 void DiskPort::submit(std::shared_ptr<VolumeView> view, uint16_t op, uint64_t offset, Bytes& data,
                       DiskRequest& request, std::function<void(uint32_t)> done) {
