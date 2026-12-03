@@ -1,5 +1,6 @@
 #pragma once
 #include "base_volume.hpp"
+#include "lru_cache.h"
 #include <mutex>
 #include <winioctl.h>
 
@@ -33,8 +34,9 @@ inline HANDLE createOverlayFile(const std::wstring& path) {
 
 class VolumeView {
 public:
-    VolumeView(std::unique_ptr<VolumeSource> source, const std::wstring& path)
-        : base(std::move(source)) {
+    VolumeView(std::unique_ptr<VolumeSource> source, const std::wstring& path,
+               std::shared_ptr<LRUCache> lruCache, CacheSourceId privateSource)
+        : base(std::move(source)), cache(std::move(lruCache)), writebackSource(privateSource) {
         LOG >> "initialize files stem=" >> path;
         data.value = createOverlayFile(path + L".rpd");
         LOG >> "created RPD stem=" >> path;
@@ -91,6 +93,7 @@ public:
             healthy = false;
             throw std::system_error(indexError ? indexError : dataError, std::system_category(), "close writeback files");
         }
+        cache->clear(writebackSource);
     }
 
 private:
@@ -135,6 +138,8 @@ private:
 
     static constexpr logging::Module LOG{"Server.Writeback"};
     BaseVolume base;
+    std::shared_ptr<LRUCache> cache;        // 所有客户机及基础卷共用的缓存。
+    const CacheSourceId writebackSource; // 本次私有回写的缓存标识，重连时随视图复用。
     Handle data{INVALID_HANDLE_VALUE};
     Handle index{INVALID_HANDLE_VALUE};
     // 按起点排序的内存索引，重叠和相邻区间均已合并。

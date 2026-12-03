@@ -96,6 +96,7 @@ struct IoDetails {
     uint64_t baseBytes = 0;
     uint64_t writebackBytes = 0;
     uint64_t headerBytes = 0;
+    uint64_t cacheHitBytes = 0; // 基础卷与私有回写中，由服务端内存满足的读取字节。
     uint64_t overwrittenBytes = 0;
     uint64_t indexMerges = 0;
 };
@@ -129,6 +130,7 @@ public:
             stats.details.baseBytes += details.baseBytes;
             stats.details.writebackBytes += details.writebackBytes;
             stats.details.headerBytes += details.headerBytes;
+            stats.details.cacheHitBytes += details.cacheHitBytes;
             stats.details.overwrittenBytes += details.overwrittenBytes;
             stats.details.indexMerges += details.indexMerges;
             if (!armed) {
@@ -180,7 +182,8 @@ private:
                  >> " window_ms=" >> elapsed >> " requests=" >> stats.requests >> " bytes=" >> stats.bytes;
             if (words[i] == "READ") {
                 line >> " base_bytes=" >> stats.details.baseBytes
-                     >> " writeback_bytes=" >> stats.details.writebackBytes >> " header_bytes=" >> stats.details.headerBytes;
+                     >> " writeback_bytes=" >> stats.details.writebackBytes >> " header_bytes=" >> stats.details.headerBytes
+                     >> " cache_hit_bytes=" >> stats.details.cacheHitBytes;
             } else {
                 line >> " new_bytes=" >> (stats.bytes - stats.details.overwrittenBytes)
                      >> " overwrite_bytes=" >> stats.details.overwrittenBytes >> " index_merges=" >> stats.details.indexMerges;

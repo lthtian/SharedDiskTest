@@ -1,6 +1,7 @@
 #include "nbd_server.hpp"
 #include "dispatch.hpp"
 #include <gtest/gtest.h>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <filesystem>
@@ -21,7 +22,10 @@ public:
         held = true;
     }
 
-    void onRead(uint64_t offset) {
+    uint64_t bytesRead() const { return sourceBytes.load(); }
+
+    void onRead(uint64_t offset, uint32_t length) {
+        sourceBytes += length;
         if (offset != 0) return;
         std::unique_lock<std::mutex> lock(mutex);
         if (!held) return;
@@ -48,6 +52,7 @@ private:
     std::condition_variable changed;  // 通知测试线程与读盘线程。
     bool held = false;                // 是否暂缓第一个扇区的读取。
     bool entered = false;             // 是否已有读请求进入等待。
+    std::atomic<uint64_t> sourceBytes{0}; // 所有视图实际从测试基础卷读取的字节总数。
 };
 
 Bytes patternedBase() {
@@ -63,7 +68,7 @@ public:
     uint64_t length() const override { return bytes.size(); }
 
     void read(uint64_t offset, uint8_t* output, uint32_t length) override {
-        readGate.onRead(offset);
+        readGate.onRead(offset, length);
         if (offset > bytes.size() || length > bytes.size() - offset) {
             throw std::runtime_error("read outside test base");
         }
@@ -169,6 +174,8 @@ void submit(MappingSession& session, WnbdRequestType type, uint64_t offset, Byte
 
 class VolumeTest : public testing::Test {
 protected:
+    explicit VolumeTest(size_t capacity = LRUCache::defaultCapacity) : cacheCapacity(capacity) {}
+
     static void SetUpTestSuite() {
         wchar_t logs[2]{};
         if (GetEnvironmentVariableW(L"SHAREDDISKTEST_TEST_LOGS", logs, 2) == 1 && logs[0] == L'1') {
@@ -184,7 +191,7 @@ protected:
         const auto path = std::filesystem::temp_directory_path() / name;
         ASSERT_TRUE(std::filesystem::create_directory(path));
         directory = path;
-        auto exports = std::make_shared<Exports>("F", directory.wstring(), prepareSource(directory));
+        auto exports = std::make_shared<Exports>("F", directory.wstring(), prepareSource(directory), cacheCapacity);
 
         Socket listener(WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, nullptr, 0, WSA_FLAG_OVERLAPPED));
         address = endpoint(firstIp, "1");
@@ -286,6 +293,12 @@ private:
     ReadGate readGate;
     std::unique_ptr<NbdServer> server;
     std::filesystem::path directory;
+    const size_t cacheCapacity;  // 用例控制的服务端全局缓存上限。
+};
+
+class SmallCacheVolumeTest : public VolumeTest {
+protected:
+    SmallCacheVolumeTest() : VolumeTest(2 * sector) {}
 };
 
 class FileVolumeTest : public VolumeTest {
@@ -367,6 +380,60 @@ TEST_F(VolumeTest, ClientsHaveIndependentViews) {
     EXPECT_EQ(readDisk(b, prefix + sector, sector), Bytes(sector, 0xdd));
     expectIndex(writeback(firstIp, ".rpi"), {prefix + sector, prefix + 2 * sector});
     expectIndex(writeback(secondIp, ".rpi"), {prefix + sector, prefix + 2 * sector});
+}
+
+TEST_F(VolumeTest, SharesBaseCacheAcrossClientsAndReadsOnlyMissingRanges) {
+    auto a = connectFrom();
+    auto b = connectFrom(secondIp);
+    const auto& base = baseContents();
+    EXPECT_EQ(readDisk(a, prefix + sector, sector), Bytes(base.begin() + sector, base.begin() + 2 * sector));
+    EXPECT_EQ(readDisk(a, prefix + 3 * sector, sector), Bytes(base.begin() + 3 * sector, base.begin() + 4 * sector));
+    ASSERT_EQ(gate().bytesRead(), 2 * sector);
+
+    // B 的大读包含 A 刚缓存的两个不相邻扇区，只需从源卷补余下三个扇区。
+    const Bytes original(base.begin(), base.begin() + 5 * sector);
+    EXPECT_EQ(readDisk(b, prefix, 5 * sector), original);
+    ASSERT_EQ(gate().bytesRead(), 5 * sector);
+    writeSector(a, prefix + 2 * sector, 0xb1);
+    Bytes changed = original;
+    std::fill_n(changed.begin() + 2 * sector, sector, uint8_t{0xb1});
+    EXPECT_EQ(readDisk(a, prefix, 5 * sector), changed);
+    EXPECT_EQ(readDisk(b, prefix, 5 * sector), original);
+    EXPECT_EQ(gate().bytesRead(), 5 * sector);
+}
+
+TEST_F(SmallCacheVolumeTest, PrivateCacheServesCommittedWritesAndRefillsAfterEviction) {
+    auto a = connectFrom();
+    auto b = connectFrom(secondIp);
+    writeSector(a, prefix, 0x31);
+    writeSector(b, prefix, 0x42);
+    EXPECT_EQ(readFile(writeback(firstIp, ".rpd"), prefix, sector), Bytes(sector, 0x31));
+
+    // 锁住 A 已提交的回写区间。缓存读仍应成功，覆盖写必须经过文件并报告失败。
+    Handle file{CreateFileW(writeback(firstIp, ".rpd").c_str(), GENERIC_READ,
+                            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)};
+    ASSERT_NE(file.value, INVALID_HANDLE_VALUE);
+    OVERLAPPED lock{};
+    lock.Offset = static_cast<DWORD>(prefix);
+    ASSERT_TRUE(LockFileEx(file.value, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, sector, 0, &lock));
+    EXPECT_EQ(readDisk(a, prefix, sector), Bytes(sector, 0x31));
+    Bytes attempted(sector, 0x55);
+    EXPECT_EQ(a.request(nbd::write, prefix, attempted.data(), sector), 5u);
+    EXPECT_EQ(readDisk(a, prefix, sector), Bytes(sector, 0x31));
+    EXPECT_EQ(readDisk(b, prefix, sector), Bytes(sector, 0x42));
+    ASSERT_TRUE(UnlockFileEx(file.value, 0, sector, 0, &lock));
+    EXPECT_EQ(readFile(writeback(firstIp, ".rpd"), prefix, sector), Bytes(sector, 0x31));
+
+    // 共享卷的两个扇区占满缓存并淘汰两份私有数据。第一次回读 A 会重新缓存 RPD。
+    const auto& base = baseContents();
+    EXPECT_EQ(readDisk(b, prefix + sector, 2 * sector), Bytes(base.begin() + sector, base.begin() + 3 * sector));
+    ASSERT_TRUE(LockFileEx(file.value, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, sector, 0, &lock));
+    EXPECT_EQ(a.request(nbd::read, prefix, attempted.data(), sector), 5u);
+    ASSERT_TRUE(UnlockFileEx(file.value, 0, sector, 0, &lock));
+    EXPECT_EQ(readDisk(a, prefix, sector), Bytes(sector, 0x31));
+    ASSERT_TRUE(LockFileEx(file.value, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, sector, 0, &lock));
+    EXPECT_EQ(readDisk(a, prefix, sector), Bytes(sector, 0x31));
 }
 
 TEST_F(VolumeTest, OverlapsReadsOnOneConnectionAndOrdersWriteAndFlush) {

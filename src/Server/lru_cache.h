@@ -1,0 +1,77 @@
+#pragma once
+#include <cstddef>
+#include <cstdint>
+#include <list>
+#include <map>
+#include <mutex>
+#include <utility>
+#include <vector>
+
+using CacheSourceId = uint64_t;
+using CacheKey = std::pair<CacheSourceId, uint64_t>;
+
+// 从请求起点开始的一段连续命中或缺口。
+class CacheReadSpan {
+public:
+    CacheReadSpan(size_t length, bool hit);
+    size_t length() const;
+    bool isHit() const;
+
+private:
+    size_t byteCount; // 连续区间的字节数。
+    bool cacheHit;    // 命中时数据已复制到调用方缓冲区。
+};
+
+class CacheNode {
+public:
+    CacheNode(CacheKey key, const uint8_t* input, size_t length);
+
+private:
+    friend class LRUCache;
+    CacheKey key;              // 数据来源和区间起点。
+    std::vector<uint8_t> data; // 从起点开始的连续有效字节。
+};
+
+using CacheNodeList = std::list<CacheNode>;
+using CacheIndex = std::map<CacheKey, CacheNodeList::iterator>;
+
+// 一个导出卷共用一条 LRU。来源 0 表示共享卷，每个私有回写视图使用独立来源。
+class LRUCache {
+public:
+    static constexpr CacheSourceId baseSource = 0;
+    static constexpr size_t defaultCapacity = 256 * 1024 * 1024;
+
+    explicit LRUCache(size_t capacity = defaultCapacity);
+
+    CacheReadSpan read(CacheSourceId source, uint64_t offset, uint8_t* output, size_t length);
+
+    // 调用方只提交已经成功读到或写入磁盘的数据。缓存分配失败时仍以磁盘为准。
+    void store(CacheSourceId source, uint64_t offset, const uint8_t* input, size_t length) noexcept;
+
+    void clear(CacheSourceId source);
+
+private:
+    static constexpr size_t mergeLimit = 1024 * 1024;
+
+    // 返回覆盖 offset 的条目，或按地址排列的后一条（可能属于其他来源）。
+    CacheIndex::iterator findRange(CacheSourceId source, uint64_t offset);
+    bool contains(CacheIndex::const_iterator entry, CacheSourceId source, uint64_t offset) const;
+    size_t gapLength(CacheIndex::const_iterator next, CacheSourceId source, uint64_t offset, size_t length) const;
+    void touch(CacheNodeList::iterator node);
+
+    size_t storeSpan(CacheSourceId source, uint64_t offset, const uint8_t* input, size_t length);
+    void insertGap(CacheIndex::iterator next, CacheKey key, const uint8_t* input, size_t length);
+    bool canAppend(const CacheNode& left, CacheKey right, size_t length) const;
+    void mergeRight(CacheNodeList::iterator left, CacheIndex::iterator right);
+
+    CacheIndex::iterator remove(CacheIndex::iterator entry);
+
+    void invalidate(CacheSourceId source, uint64_t offset, size_t length);
+    void clearSource(CacheSourceId source);
+
+    const size_t capacity; // 数据容量上限，按有效字节计量。
+    size_t used = 0;       // 当前所有节点的有效字节总数。
+    std::mutex mutex;      // 保护区间索引、数据及全局访问顺序。
+    CacheNodeList list;    // 链首最近使用，链尾最先淘汰。
+    CacheIndex index;      // 按来源和区间起点索引同一批节点。
+};

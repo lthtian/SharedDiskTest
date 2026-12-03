@@ -6,6 +6,8 @@
     </Filter>
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="lru_cache.h" />
+    <ClCompile Include="lru_cache.cpp" />
     <ClInclude Include="..\Common\net.hpp">
       <Filter>Common</Filter>
     </ClInclude>

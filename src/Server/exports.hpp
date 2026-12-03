@@ -7,9 +7,11 @@
 class Exports {
 public:
     Exports(std::string name, std::wstring writebackDirectory,
-            std::function<std::unique_ptr<VolumeSource>()> sourceFactory)
+            std::function<std::unique_ptr<VolumeSource>()> sourceFactory,
+            size_t cacheCapacity = LRUCache::defaultCapacity)
         : volumeName(std::move(name)), byteSize(BaseVolume(sourceFactory()).size()),
-          directory(std::move(writebackDirectory)), openSource(std::move(sourceFactory)) {
+          directory(std::move(writebackDirectory)), openSource(std::move(sourceFactory)),
+          cache(std::make_shared<LRUCache>(cacheCapacity)) {
         const BOOL created = CreateDirectoryW(directory.c_str(), nullptr);
         if (!created) {
             const DWORD error = GetLastError();
@@ -45,7 +47,7 @@ public:
         if (it == views.end()) {
             const auto path = directory + L"\\" + std::wstring(peer.begin(), peer.end()) +
                               L"_" + std::wstring(volumeName.begin(), volumeName.end());
-            auto view = std::make_shared<VolumeView>(openSource(), path);
+            auto view = std::make_shared<VolumeView>(openSource(), path, cache, nextWritebackSource++);
             it = views.emplace(peer, Entry{std::move(view), {}}).first;
         }
         // 会话及其在途 I/O 都结束后才允许重连。完成回调可以来自不同线程。
@@ -75,6 +77,8 @@ private:
     const uint64_t byteSize;
     std::wstring directory;
     std::function<std::unique_ptr<VolumeSource>()> openSource;
+    std::shared_ptr<LRUCache> cache;         // 此导出卷及其私有回写的全局 LRU。
+    CacheSourceId nextWritebackSource = 1; // 在视图表锁内分配，0 留给基础卷。
     std::mutex mutex;
     std::map<std::string, Entry> views;
 };

@@ -284,45 +284,60 @@ private:
             if (range != view->ranges.end()) stop = std::min(stop, covered ? range->end : range->begin);
             if (!covered && offset < BaseVolume::partitionOffset)
                 stop = std::min(stop, BaseVolume::partitionOffset);
-            position = stop;
             const auto length = static_cast<DWORD>(stop - offset);
             auto* output = data.data() + (offset - start);
-
-            if (covered) {
-                request.io.writebackBytes += length;
-                LOG.trace() >> "READ " >> request >> " source=RPD range=" >> ByteRange{offset, stop};
-                file(false, view->data.value, offset, output, length, &VolumeIo::readNext);
-                return;
-            }
-            if (offset < BaseVolume::partitionOffset) {
+            if (!covered && offset < BaseVolume::partitionOffset) {
                 view->base.readHeader(offset, output, length);
                 request.io.headerBytes += length;
                 LOG.trace() >> "READ " >> request >> " source=synthetic_header offset=" >> offset >> " bytes=" >> length;
+                position = stop;
                 continue;
             }
-            const uint64_t sourceOffset = offset - BaseVolume::partitionOffset;
-            request.io.baseBytes += length;
-            LOG.trace() >> "READ " >> request >> " source=base offset=" >> offset
-                        >> " volume_offset=" >> sourceOffset >> " bytes=" >> length;
-            const HANDLE source = view->base.backing().overlappedHandle();
-            if (source == INVALID_HANDLE_VALUE) {
-                background([this, sourceOffset, output, length] {
-                    view->base.backing().read(sourceOffset, output, length);
-                }, &VolumeIo::readNext);
-            } else {
-                // FILE_FLAG_NO_BUFFERING 要求页对齐。缓冲区归本次读所有，直到完成后复制。
-                if (!aligned) aligned.reset(VirtualAlloc(nullptr, data.size(), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
-                if (!aligned) throwLastWin32Error("allocate aligned volume buffer");
-                rawLength = length;
-                file(false, source, sourceOffset, aligned.get(), length, &VolumeIo::copyRawRead);
+            readSource = covered ? view->writebackSource : LRUCache::baseSource;
+            sourceOffset = covered ? offset : offset - BaseVolume::partitionOffset;
+            const auto span = view->cache->read(readSource, sourceOffset, output, length);
+            readLength = static_cast<DWORD>(span.length());
+            position += readLength;
+            auto& sourceBytes = covered ? request.io.writebackBytes : request.io.baseBytes;
+            sourceBytes += readLength;
+            LOG.trace() >> "READ " >> request >> " source=" >> (covered ? "RPD" : "base") >> " offset=" >> offset
+                        >> " source_offset=" >> sourceOffset >> " bytes=" >> readLength >> " cache=" >> (span.isHit() ? "hit" : "miss");
+            if (span.isHit()) {
+                request.io.cacheHitBytes += readLength;
+                continue;
             }
+            readCacheMiss(output);
             return;
         }
         succeed();
     }
 
+    void readCacheMiss(uint8_t* output) {
+        if (readSource == view->writebackSource) {
+            file(false, view->data.value, sourceOffset, output, readLength, &VolumeIo::cacheRead);
+            return;
+        }
+        const HANDLE source = view->base.backing().overlappedHandle();
+        if (source == INVALID_HANDLE_VALUE) {
+            background([this, output] { view->base.backing().read(sourceOffset, output, readLength); },
+                       &VolumeIo::cacheRead);
+            return;
+        }
+        // 真实卷的非缓冲读取需要对齐空间，读取成功后才填入响应和缓存。
+        if (!aligned) aligned.reset(VirtualAlloc(nullptr, data.size(), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        if (!aligned) throwLastWin32Error("allocate aligned volume buffer");
+        file(false, source, sourceOffset, aligned.get(), readLength, &VolumeIo::copyRawRead);
+    }
+
+    uint8_t* readOutput() { return data.data() + (position - start - readLength); }
+
     void copyRawRead() {
-        std::memcpy(data.data() + (position - start - rawLength), aligned.get(), rawLength);
+        std::memcpy(readOutput(), aligned.get(), readLength);
+        cacheRead();
+    }
+
+    void cacheRead() {
+        view->cache->store(readSource, sourceOffset, readOutput(), readLength);
         readNext();
     }
 
@@ -362,7 +377,7 @@ private:
         LOG.trace() >> "WRITE " >> request >> " target=RPD range=" >> ByteRange{start, start + data.size()} >> " result=OK";
         if (merged.empty()) {
             LOG.trace() >> "RPI " >> request >> " action=unchanged entries=" >> view->ranges.size();
-            succeed();
+            commitWrite();
             return;
         }
         phase = WritePhase::writingIndex;
@@ -405,6 +420,12 @@ private:
         }
         view->ranges.swap(merged);
         LOG.trace() >> "RPI " >> request >> " action=updated entries=" >> view->ranges.size();
+        commitWrite();
+    }
+
+    void commitWrite() {
+        // RPD 和必要的 RPI 更新均已成功，读者才能看到新版数据。
+        view->cache->store(view->writebackSource, start, data.data(), data.size());
         succeed();
     }
 
@@ -417,7 +438,9 @@ private:
     DiskRequest& request;                   // 请求编号、对端和统计信息。
     std::function<void(uint32_t)> done;     // 通知网络层整笔 NBD 请求的结果。
     std::unique_ptr<void, FreePages> aligned; // 真实卷非缓冲读的对齐空间。
-    DWORD rawLength = 0;                    // 当前在途真实卷读取的长度。
+    CacheSourceId readSource = LRUCache::baseSource; // 当前读取的基础卷或私有回写。
+    uint64_t sourceOffset = 0;              // 当前读取区间在对应来源中的起点。
+    DWORD readLength = 0;                   // 当前命中或待补读的字节数。
     WritePhase phase = WritePhase::preparing; // 确定写入失败后需要恢复的文件。
     std::vector<ByteRange> overlaps;        // 写前必须备份的已有有效区间。
     Bytes previous;                         // 已有有效区间在写入前的内容。

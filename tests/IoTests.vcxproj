@@ -49,12 +49,14 @@
     <ClCompile Include="client_iocp_test.cpp" />
     <ClCompile Include="..\src\Client\nbd_transport.cpp" />
     <ClCompile Include="volume_test.cpp" />
+    <ClCompile Include="lru_cache_test.cpp" />
     <ClCompile Include="disk_port_test.cpp" />
     <ClCompile Include="nbd_queue_test.cpp" />
     <ClCompile Include="driver_opcode_test.cpp" />
     <ClCompile Include="..\src\Server\nbd_server.cpp" />
     <ClCompile Include="..\src\Server\network_port.cpp" />
     <ClCompile Include="..\src\Server\disk_port.cpp" />
+    <ClCompile Include="..\src\Server\lru_cache.cpp" />
     <ClInclude Include="..\src\Client\dispatch.hpp" />
     <ClInclude Include="..\src\Common\net.hpp" />
     <ClInclude Include="..\src\Common\log.hpp" />

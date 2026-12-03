@@ -1,6 +1,7 @@
 #include "disk_port.hpp"
 #include "volume_view.hpp"
 #include <gtest/gtest.h>
+#include <atomic>
 #include <filesystem>
 #include <future>
 
@@ -43,9 +44,30 @@ private:
     HANDLE release;                     // 允许第一笔读取完成。
 };
 
+class CountedSource final : public VolumeSource {
+public:
+    CountedSource(const Bytes& contents, std::atomic<uint64_t>& bytesRead)
+        : contents(contents), bytesRead(bytesRead) {}
+
+    uint64_t length() const override { return contents.size(); }
+
+    void read(uint64_t offset, uint8_t* output, uint32_t length) override {
+        if (offset > contents.size() || length > contents.size() - offset)
+            throw std::runtime_error("read outside counted source");
+        std::memcpy(output, contents.data() + offset, length);
+        bytesRead += length;
+    }
+
+private:
+    const Bytes& contents;             // 两个视图共享的基础卷字节。
+    std::atomic<uint64_t>& bytesRead;  // 跨视图统计源卷实际读取量。
+};
+
 class TestRequest {
 public:
     explicit TestRequest(uint64_t number) : context{peer, exportName, number, 0} {}
+
+    uint64_t cacheHits() const { return context.io.cacheHitBytes; }
 
     std::future<uint32_t> submit(DiskPort& port, const std::shared_ptr<VolumeView>& view,
                                  uint16_t op, uint64_t offset, Bytes& bytes) {
@@ -75,7 +97,7 @@ protected:
         port.reset();
         view.reset();
         if (directory.empty()) return;
-        for (const auto* name : {L"base.bin", L"test.rpd", L"test.rpi"})
+        for (const auto* name : {L"base.bin", L"test.rpd", L"test.rpi", L"other.rpd", L"other.rpi"})
             std::filesystem::remove(directory / name);
         EXPECT_TRUE(std::filesystem::remove(directory));
     }
@@ -94,7 +116,8 @@ protected:
     }
 
     void open(std::unique_ptr<VolumeSource> source) {
-        view = std::make_shared<VolumeView>(std::move(source), (directory / L"test").wstring());
+        view = std::make_shared<VolumeView>(std::move(source), (directory / L"test").wstring(),
+                                            std::make_shared<LRUCache>(), 1);
     }
 
     uint32_t execute(uint16_t op, uint64_t offset, Bytes& bytes) {
@@ -105,6 +128,7 @@ protected:
     DiskPort& disk() { return *port; }
     const std::shared_ptr<VolumeView>& volume() const { return view; }
     std::filesystem::path indexPath() const { return directory / L"test.rpi"; }
+    std::filesystem::path volumePath(const wchar_t* name) const { return directory / name; }
 
 private:
     std::filesystem::path directory;   // 本用例独占的临时基础文件和回写目录。
@@ -129,6 +153,43 @@ TEST_F(DiskPortTest, ReadsRealFileAndOverlayAndFlushesBothFiles) {
     Bytes empty;
     EXPECT_EQ(execute(nbd::flush, 0, empty), 0u);
     EXPECT_EQ(std::filesystem::file_size(indexPath()), sizeof(ByteRange));
+}
+
+TEST_F(DiskPortTest, SharedBaseMissesReadOnlyGapsAndEvictedPrivateDataRefills) {
+    Bytes base(sourceBytes);
+    for (size_t i = 0; i < base.size(); ++i) base[i] = static_cast<uint8_t>(i % 251);
+    std::atomic<uint64_t> bytesRead{0};
+    auto cache = std::make_shared<LRUCache>(base.size());
+    auto a = std::make_shared<VolumeView>(std::make_unique<CountedSource>(base, bytesRead), volumePath(L"test").wstring(), cache, 1);
+    auto b = std::make_shared<VolumeView>(std::make_unique<CountedSource>(base, bytesRead), volumePath(L"other").wstring(), cache, 2);
+
+    uint64_t sequence = 0;
+    auto read = [&](const std::shared_ptr<VolumeView>& target, uint32_t begin, uint32_t length, uint32_t cached) {
+        TestRequest request(++sequence);
+        Bytes bytes(length);
+        EXPECT_EQ(request.submit(disk(), target, nbd::read, prefix + begin, bytes).get(), 0u);
+        EXPECT_EQ(request.cacheHits(), cached);
+        return bytes;
+    };
+    read(a, sector, sector, 0);
+    read(a, 3 * sector, sector, 0);
+    const Bytes firstFive(base.begin(), base.begin() + 5 * sector);
+    EXPECT_EQ(read(b, 0, 5 * sector, 2 * sector), firstFive);
+    EXPECT_EQ(bytesRead.load(), 5 * sector);
+
+    TestRequest write(++sequence);
+    Bytes payload(sector, 0xbe);
+    ASSERT_EQ(write.submit(disk(), a, nbd::write, prefix + 2 * sector, payload).get(), 0u);
+    Bytes mixed = firstFive;
+    std::copy(payload.begin(), payload.end(), mixed.begin() + 2 * sector);
+    EXPECT_EQ(read(a, 0, 5 * sector, 5 * sector), mixed);
+    EXPECT_EQ(read(b, 0, 5 * sector, 5 * sector), firstFive);
+
+    // B 读完基础卷后共享节点占满缓存，A 的私有节点被淘汰，连续两次读分别来自 RPD 和缓存。
+    EXPECT_EQ(read(b, 0, sourceBytes, 5 * sector), base);
+    EXPECT_EQ(read(a, 2 * sector, sector, 0), payload);
+    EXPECT_EQ(read(a, 2 * sector, sector, sector), payload);
+    EXPECT_EQ(bytesRead.load(), base.size());
 }
 
 TEST_F(DiskPortTest, FailedIndexWriteRollsBackBeforeNextRead) {
