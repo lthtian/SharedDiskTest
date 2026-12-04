@@ -213,7 +213,7 @@ std::wstring RestoreCatalog::pointStem(const RestorePoint& point) const {
     return (fs::path(directory) / (L"image_backup_1_" + point.name)).wstring();
 }
 
-RestoreConfig RestoreCatalog::readConfig() const {
+RestoreConfig RestoreCatalog::readConfig(const std::string& volume) const {
     const auto path = fs::path(directory) / L"restore_points.json";
     if (!fs::exists(path)) return {};
     std::string text;
@@ -224,6 +224,10 @@ RestoreConfig RestoreCatalog::readConfig() const {
         if (file.bad()) throw std::runtime_error("cannot read restore_points.json");
     }
     auto config = decodeConfig(text);
+    if (!volume.empty() && ((!config.volume.empty() && config.volume != volume) ||
+        (config.pending && config.pending->volume != volume))) {
+        throw std::runtime_error("restore catalog belongs to a different source volume");
+    }
     if (!config.publishingName.empty()) recoverPublish(config);
     return config;
 }
@@ -256,18 +260,14 @@ void RestoreCatalog::recoverPublish(RestoreConfig& config) const {
     saveConfig(config);
 }
 
-RestoreConfig RestoreCatalog::load() const {
+RestoreConfig RestoreCatalog::load(const std::string& volume) const {
     CatalogGuard guard;
-    return readConfig();
+    return readConfig(volume);
 }
 
 RestoreConfig RestoreCatalog::loadForServer(const std::string& volume) const {
     CatalogGuard guard;
-    auto config = readConfig();
-    if (!volume.empty() && ((!config.volume.empty() && config.volume != volume) ||
-        (config.pending && config.pending->volume != volume))) {
-        throw std::runtime_error("restore catalog belongs to a different source volume");
-    }
+    auto config = readConfig(volume);
     if (!config.pending) return config;
     const auto temp = temporaryStem(*config.pending);
     if (config.pending->ip != config.superIp) {

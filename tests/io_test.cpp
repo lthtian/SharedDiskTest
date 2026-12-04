@@ -3,6 +3,15 @@
 #include <gtest/gtest.h>
 #include <future>
 
+int main(int argc, char** argv) {
+    testing::InitGoogleTest(&argc, argv);
+    wchar_t logs[2]{};
+    if (GetEnvironmentVariableW(L"SHAREDDISKTEST_TEST_LOGS", logs, 2) == 1 && logs[0] == L'1') {
+        if (!logging::initialize(L"mini-server.log", false, true)) return 1;
+    }
+    return RUN_ALL_TESTS();
+}
+
 // Hold one READ reply so shutdown runs with a request outstanding on the wire.
 TEST(ClientDispatch, FinishesSessionAfterInFlightRead) {
     Winsock winsock;

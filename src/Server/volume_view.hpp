@@ -12,9 +12,9 @@ inline void markForDeletion(HANDLE file, bool remove) {
     }
 }
 
-inline HANDLE openOverlayFile(const std::wstring& path, DWORD disposition) {
+inline HANDLE openOverlayFile(const std::wstring& path, DWORD disposition, DWORD extraFlags = 0) {
     auto file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE, FILE_SHARE_READ,
-                            nullptr, disposition, FILE_FLAG_OVERLAPPED, nullptr);
+                            nullptr, disposition, FILE_FLAG_OVERLAPPED | extraFlags, nullptr);
     if (file == INVALID_HANDLE_VALUE) {
         throwLastWin32Error("open writeback file");
     }
@@ -58,15 +58,7 @@ public:
 
     void discard(const DiskRequest& request) {
         LOG >> "delete writeback files " >> request;
-        // 两个文件都标记成功后再关闭句柄。第二个标记失败时，撤销第一个。
-        markForDeletion(index.value, true);
-        try {
-            markForDeletion(data.value, true);
-        } catch (...) {
-            markForDeletion(index.value, false);
-            LOG >> "cancelled RPI deletion " >> request;
-            throw;
-        }
+        // 普通回写创建时已设为关闭即删除；显式结束会话须在回复前关闭。
         const DWORD indexError = CloseHandle(index.value) ? ERROR_SUCCESS : GetLastError();
         if (!indexError) index.value = INVALID_HANDLE_VALUE;
         const DWORD dataError = CloseHandle(data.value) ? ERROR_SUCCESS : GetLastError();
@@ -89,14 +81,15 @@ private:
     void createOverlay() {
         // 先记父点。进程在新建两个空文件之间退出时，启动恢复仍能识别这轮回写。
         if (onFirstWrite) onFirstWrite();
-        Handle rpd{openOverlayFile(stem + L".rpd", CREATE_NEW)};
+        // 在途磁盘请求也持有视图；普通回写会在最后一个使用者收尾后删除。
+        const DWORD flags = onFirstWrite ? 0 : FILE_FLAG_DELETE_ON_CLOSE;
+        Handle rpd{openOverlayFile(stem + L".rpd", CREATE_NEW, flags)};
         Handle rpi{INVALID_HANDLE_VALUE};
         try {
             initializeDiskControl(rpd.value, FSCTL_SET_SPARSE);
-            rpi.value = openOverlayFile(stem + L".rpi", CREATE_NEW);
+            rpi.value = openOverlayFile(stem + L".rpi", CREATE_NEW, flags);
         } catch (...) {
-            if (rpi.value != INVALID_HANDLE_VALUE) markForDeletion(rpi.value, true);
-            markForDeletion(rpd.value, true);
+            if (onFirstWrite) markForDeletion(rpd.value, true);
             throw;
         }
         data.value = std::exchange(rpd.value, INVALID_HANDLE_VALUE);
@@ -156,7 +149,7 @@ private:
     static constexpr logging::Module LOG{"Server.Writeback"};
     BaseVolume base;
     std::shared_ptr<LRUCache> cache;        // 所有客户机及基础卷共用的缓存。
-    const CacheSourceId writebackSource; // 本次私有回写的缓存标识，重连时随视图复用。
+    const CacheSourceId writebackSource; // 本次挂盘独占的私有回写缓存标识。
     std::wstring stem;                   // 此客户机回写文件的共同路径前缀。
     std::shared_ptr<RestoreView> restore; // 挂盘时固定的还原点视图，可为空。
     std::function<void()> onFirstWrite;   // 首次创建超管回写时登记父点。

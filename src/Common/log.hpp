@@ -100,17 +100,18 @@ struct IoDetails {
     uint64_t cacheHitBytes = 0; // 基础卷与私有回写中，由服务端内存满足的读取字节。
     uint64_t overwrittenBytes = 0;
     uint64_t indexMerges = 0;
+    uint64_t localBytes = 0; // 客户机本地回写满足的字节数。
 };
 
 class IoSummary {
 public:
-    IoSummary(const std::string& peer, unsigned port, const std::string& exportName) noexcept
-        : peer(peer), port(port), exportName(exportName) {
+    explicit IoSummary(const std::string& exportName, const std::string* peer = nullptr, unsigned port = 0) noexcept
+        : exportName(exportName), peer(peer), port(port) {
         if (summaryEnabled) {
             timer = CreateThreadpoolTimer(onTimer, this, nullptr);
             if (!timer) {
                 const DWORD error = GetLastError();
-                LOG.error() >> "cannot start I/O summary timer ip=" >> peer >> " win32_error=" >> error;
+                module().error() >> "cannot start I/O summary timer win32_error=" >> error;
             }
         }
     }
@@ -135,6 +136,7 @@ public:
             stats.details.cacheHitBytes += details.cacheHitBytes;
             stats.details.overwrittenBytes += details.overwrittenBytes;
             stats.details.indexMerges += details.indexMerges;
+            stats.details.localBytes += details.localBytes;
             if (!armed) {
                 ULARGE_INTEGER due{};
                 due.QuadPart = static_cast<ULONGLONG>(-10'000'000LL); // Relative time, in 100 ns units.
@@ -179,10 +181,14 @@ private:
         for (size_t i = 0; i < words.size(); ++i) {
             const auto& stats = snapshot[i];
             if (!stats.requests) continue;
-            auto line = LOG >> words[i];
-            line >> " ip=" >> peer >> " peer_port=" >> port >> " export=" >> exportName
-                 >> " window_ms=" >> elapsed >> " requests=" >> stats.requests >> " bytes=" >> stats.bytes;
-            if (words[i] == "READ") {
+            auto line = module() >> words[i];
+            if (peer) line >> " ip=" >> *peer >> " peer_port=" >> port;
+            line >> " export=" >> exportName >> " window_ms=" >> elapsed
+                 >> " requests=" >> stats.requests >> " bytes=" >> stats.bytes;
+            if (!peer) {
+                line >> " local_bytes=" >> stats.details.localBytes
+                     >> " remote_bytes=" >> (stats.bytes - stats.details.localBytes);
+            } else if (words[i] == "READ") {
                 line >> " base_bytes=" >> stats.details.baseBytes
                      >> " restore_bytes=" >> stats.details.restoreBytes
                      >> " writeback_bytes=" >> stats.details.writebackBytes >> " header_bytes=" >> stats.details.headerBytes
@@ -194,11 +200,11 @@ private:
         }
     }
 
-    static constexpr Module LOG{"Server.IO"};
+    Module module() const noexcept { return {peer ? "Server.IO" : "Client.IO"}; }
     static constexpr std::array<std::string_view, 2> words{"READ", "WRITE"};
-    const std::string& peer;
-    unsigned port;
-    const std::string& exportName;
+    const std::string& exportName; // 挂盘或会话持有，寿命覆盖定时器。
+    const std::string* peer;       // 服务端汇总关联的客户机 IP，客户端本地汇总为空。
+    unsigned port;                 // 服务端记录的对端端口。
     SRWLOCK pendingLock = SRWLOCK_INIT;
     std::array<Totals, words.size()> pending{};
     PTP_TIMER timer = nullptr;

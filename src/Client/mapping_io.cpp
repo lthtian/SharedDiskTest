@@ -58,7 +58,7 @@ public:
         : session(session), adapter(adapter), connection(connection), removeDevice(removeDevice),
           network(port.value, session.remoteDisk().nativeSocket()),
           dispatch(session.remoteDisk().size(), session.remoteDisk().isReadOnly(),
-                   session.remoteDisk().supportsFlush(), session.localWriteback(),
+                   session.remoteDisk().supportsFlush(), session.localWriteback(), session.ioSummary(),
                    [this](uint16_t op, uint64_t offset, uint8_t* data, uint32_t size, NbdTransport::CompleteCb done) {
                        network.submit(op, offset, data, size, std::move(done));
                    }) {

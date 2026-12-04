@@ -30,7 +30,7 @@ struct WireRequest {
 class DispatchProbe {
 public:
     explicit DispatchProbe(uint64_t localBytes) : local(localBytes),
-        dispatcher(64 * sector, false, true, local, [this](uint16_t op, uint64_t offset, uint8_t* data,
+        dispatcher(64 * sector, false, true, local, summary, [this](uint16_t op, uint64_t offset, uint8_t* data,
             uint32_t length, std::function<void(uint32_t)> done) {
                 wire.push_back({op, offset, data, length, std::move(done)});
             }) {}
@@ -54,6 +54,8 @@ public:
 
 private:
     LocalWriteback local;            // 当前挂盘的本地回写空间。
+    const std::string exportName{"F"};  // 模拟挂盘名称。
+    logging::IoSummary summary{exportName}; // 测试与实际挂盘共用的汇总入口。
     AsyncDispatch dispatcher;        // 经过与真实客户端相同的请求分派。
     std::vector<WireRequest> wire;   // 等待测试按指定顺序完成的网络请求。
     std::vector<Result> results;     // 交还驱动的次序及结果。

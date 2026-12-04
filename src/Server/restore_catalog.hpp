@@ -29,7 +29,7 @@ struct RestoreConfig {
 class RestoreCatalog {
 public:
     explicit RestoreCatalog(std::wstring directory);
-    RestoreConfig load() const;
+    RestoreConfig load(const std::string& volume = {}) const;
     RestoreConfig loadForServer(const std::string& volume = {}) const;
     void setSuperIp(const std::string& ip) const;
     void use(RestorePointId id) const;
@@ -39,7 +39,7 @@ public:
     std::vector<RestoreRange> view(const RestoreConfig& config, RestorePointId id) const;
 
 private:
-    RestoreConfig readConfig() const;
+    RestoreConfig readConfig(const std::string& volume = {}) const;
     void saveConfig(const RestoreConfig& config) const;
     void recoverPublish(RestoreConfig& config) const;
     std::wstring temporaryStem(const PendingWriteback& pending) const;

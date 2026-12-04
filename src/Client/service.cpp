@@ -112,7 +112,7 @@ void serveMapping() {
 
     worker.join();
     if (failed) std::rethrow_exception(failed);
-    LOG >> "disconnecting export=" >> exportName >> " writeback=retain";
+    LOG >> "disconnecting export=" >> exportName;
     remote.request(nbd::disconnect, 0, nullptr, 0);
 }
 
@@ -149,7 +149,7 @@ void WINAPI serviceMain(DWORD, wchar_t**) {
 }
 
 void initializeClientLog(bool service) {
-    if (!logging::initialize(L"mini-client.log", service) && service)
+    if (!logging::initialize(L"mini-client.log", service, true) && service)
         logFailure("cannot initialize SharedDiskTest service log file");
 }
 

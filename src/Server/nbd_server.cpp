@@ -44,7 +44,7 @@ public:
     NbdSession(std::shared_ptr<NetworkConnection> connection, std::shared_ptr<Exports> exports,
                DiskPort& disk)
         : connection(std::move(connection)), exports(std::move(exports)), disk(disk),
-          port(ntohs(this->connection->peer().sin_port)), summary(peer, port, name) {
+          port(ntohs(this->connection->peer().sin_port)), summary(name, &peer, port) {
         char address[INET_ADDRSTRLEN]{};
         if (!inet_ntop(AF_INET, &this->connection->peer().sin_addr, address, sizeof(address)))
             throw std::runtime_error("invalid IPv4 peer");
@@ -130,6 +130,7 @@ private:
         }
         name = selected.name;
         view = result;
+        writeback = exports->isSuper(peer) ? "retained" : "delete_on_close";
         Bytes info, reply;
         if (option == nbd::go) put(info, 0, 2);
         put(info, view->size(), 8); put(info, nbd::serverFlags, 2);

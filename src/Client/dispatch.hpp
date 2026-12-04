@@ -24,6 +24,14 @@ inline uint32_t transferWnbdSectors(RemoteDisk& disk, LocalWriteback* local, con
 
 inline constexpr logging::Module localWritebackLog{"Client.LocalWriteback"};
 
+inline void recordClientIo(logging::IoSummary& summary, const WNBD_IO_REQUEST& req, uint32_t localBytes) {
+    const bool reading = req.RequestType == WnbdReqTypeRead;
+    const auto sectors = reading ? req.Cmd.Read.BlockCount : req.Cmd.Write.BlockCount;
+    logging::IoDetails details;
+    details.localBytes = localBytes;
+    summary.record(reading ? "READ" : "WRITE", sectors * LocalWriteback::sectorSize, details);
+}
+
 // 成功时报告整笔 I/O 实际走过的两条路径。失败时远端可能已经完成部分写入。
 inline void logLocalWritebackIo(const LocalWriteback& local, const WNBD_IO_REQUEST& req, uint32_t localBytes, uint32_t error,
                                 const char* exception = nullptr) {
@@ -49,7 +57,8 @@ inline void logLocalWritebackIo(const LocalWriteback& local, const WNBD_IO_REQUE
 
 // 处理 FETCH_REQ 交付的磁盘请求，成功的读操作须一并向驱动返回数据。
 inline uint32_t dispatchWnbdRequest(RemoteDisk& disk, const WNBD_IO_REQUEST& req, uint8_t* buffer,
-                                    size_t capacity, WNBD_IO_RESPONSE& reply, LocalWriteback* local = nullptr) {
+                                    size_t capacity, WNBD_IO_RESPONSE& reply, LocalWriteback* local = nullptr,
+                                    logging::IoSummary* summary = nullptr) {
     reply = {};
     reply.RequestHandle = req.RequestHandle;
     reply.RequestType = req.RequestType;
@@ -73,6 +82,7 @@ inline uint32_t dispatchWnbdRequest(RemoteDisk& disk, const WNBD_IO_REQUEST& req
             if (!error && reading) readBytes = sectors * sectorSize;
         }
         if (local) logLocalWritebackIo(*local, req, localBytes, error);
+        if (!error && summary) recordClientIo(*summary, req, localBytes);
     } else if (req.RequestType == WnbdReqTypeFlush && disk.supportsFlush()) {
         error = disk.request(nbd::flush, 0, nullptr, 0);
     }
@@ -88,7 +98,7 @@ inline uint32_t dispatchWnbdRequest(RemoteDisk& disk, const WNBD_IO_REQUEST& req
 class MappingSession {
 public:
     explicit MappingSession(RemoteDisk& remote, HANDLE event = nullptr, uint64_t localWritebackBytes = 0)
-        : preshutdown(event), disk(remote), local(localWritebackBytes) {
+        : preshutdown(event), disk(remote), local(localWritebackBytes), summary(remote.name()) {
         if (local.enabled())
             localWritebackLog >> "enabled limit_bytes=" >> localWritebackBytes
                               >> " flush_target=" >> (disk.supportsFlush() ? "remote" : "unsupported")
@@ -97,6 +107,7 @@ public:
 
     const RemoteDisk& remoteDisk() const { return disk; }
     LocalWriteback& localWriteback() { return local; }
+    logging::IoSummary& ioSummary() { return summary; }
 
     // 完成线程在第一笔请求开始时占用连接，最后一笔网络回复处理完再交给预关机线程。
     std::unique_lock<std::timed_mutex> beginAsyncBatch() {
@@ -123,7 +134,7 @@ public:
             std::lock_guard<std::timed_mutex> guard(wire);
             if (!shuttingDown()) {
                 inSync = false;
-                auto bytes = dispatchWnbdRequest(disk, req, data, size, reply, local.enabled() ? &local : nullptr);
+                auto bytes = dispatchWnbdRequest(disk, req, data, size, reply, local.enabled() ? &local : nullptr, &summary);
                 inSync = true;
                 return bytes;
             }
@@ -168,4 +179,5 @@ private:
     bool inSync = true;     // 所有在途 NBD 请求均已收齐回复。
     RemoteDisk& disk;       // 当前映射对应的服务端连接。
     LocalWriteback local;   // 随当前映射释放的本地回写。
+    logging::IoSummary summary; // 按当前挂盘累计成功的驱动读写请求。
 };

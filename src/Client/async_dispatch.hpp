@@ -11,9 +11,10 @@ public:
     using SubmitCb = std::function<void(uint16_t, uint64_t, uint8_t*, uint32_t, std::function<void(uint32_t)>)>;
     using DoneCb = std::function<void(WNBD_IO_RESPONSE, uint32_t)>;
 
-    AsyncDispatch(uint64_t diskSize, bool readOnly, bool flushSupported, LocalWriteback& local, SubmitCb submit)
+    AsyncDispatch(uint64_t diskSize, bool readOnly, bool flushSupported, LocalWriteback& local,
+                  logging::IoSummary& summary, SubmitCb submit)
         : diskSectors(diskSize / LocalWriteback::sectorSize), readOnly(readOnly), flushSupported(flushSupported),
-          local(local), submit(std::move(submit)) {}
+          local(local), summary(summary), submit(std::move(submit)) {}
 
     void enqueue(const WNBD_IO_REQUEST& req, uint8_t* data, size_t capacity, DoneCb done) {
         if (stopped) throw std::logic_error("dispatch after abort");
@@ -139,9 +140,10 @@ private:
             response.Status.SenseKey = error == 22 ? 0x05 : 0x04;
             response.Status.ASC = error == 22 ? 0x24 : 0x44;
         }
-        if (local.enabled() && (request->reading() || request->writing())) {
+        if (request->reading() || request->writing()) {
             const auto bytes = request->transfer ? request->transfer->localBytes() : 0;
-            logLocalWritebackIo(local, request->req, bytes, error);
+            if (local.enabled()) logLocalWritebackIo(local, request->req, bytes, error);
+            if (!error) recordClientIo(summary, request->req, bytes);
         }
 
         const uint32_t readBytes = !error && request->reading() ? request->sectors() * LocalWriteback::sectorSize : 0;
@@ -155,6 +157,7 @@ private:
     const bool readOnly;             // 导出是否只读。
     const bool flushSupported;       // 服务端声明的刷新能力。
     LocalWriteback& local;           // 本次映射私有的内存回写。
+    logging::IoSummary& summary;     // 本地与远端区间合为一笔驱动请求统计。
     SubmitCb submit;                 // 按 TCP 顺序投递远端区间。
     std::deque<RequestPtr> waiting;  // 被前序本地操作或 FUA 挡住的请求。
     size_t localReads = 0;           // 尚在读取同一本地回写视图的请求数。

@@ -151,7 +151,7 @@ inline const char* operationName(uint64_t op) {
 class RemoteDisk {
 public:
     RemoteDisk(const sockaddr_in& addr, const std::string& name) : RemoteDisk(dial(addr), name) {}
-    RemoteDisk(Socket connection, const std::string& name) : socket(std::move(connection)) {
+    RemoteDisk(Socket connection, const std::string& name) : socket(std::move(connection)), exportName(name) {
         uint8_t hello[18];
         socket.read(hello, sizeof(hello));
         const auto handshakeFlags = static_cast<uint32_t>(number(hello + 16, 2));
@@ -175,6 +175,7 @@ public:
     }
 
     uint64_t size() const { return byteSize; }
+    const std::string& name() const { return exportName; }
     bool isReadOnly() const { return (flags & nbd::readOnly) != 0; }
     bool supportsFlush() const { return (flags & nbd::sendFlush) != 0; }
     SOCKET nativeSocket() const { return socket.fd; }
@@ -204,6 +205,7 @@ public:
 
 private:
     Socket socket;
+    std::string exportName; // 握手选定的导出名。
     uint64_t byteSize;
     uint16_t flags;
     uint64_t sequence = 0;

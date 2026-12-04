@@ -38,7 +38,8 @@ try {
     $console = Get-Content -LiteralPath $stdout -Encoding UTF8
     if ($recorded -match '\] FLUSH (receive |.*result=OK)') { throw 'Unexpected successful flush detail' }
     foreach ($pattern in 'source=base', 'source=RPD', 'action=overwrite', 'RPI plan .*action=merge', 'WRITE rollback .*result=OK',
-        'DELETE .*file=RPI', 'DELETE .*file=RPD', 'reason=connection_error writeback=retained', 'reason=clean_finish writeback=deleted') {
+        'DELETE .*file=RPI', 'DELETE .*file=RPD', 'reason=connection_error writeback=delete_on_close',
+        'reason=connection_error writeback=retained', 'reason=clean_finish writeback=deleted') {
         $line = $console -match ("^\[\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3}\] \[Server\..+?\] .*" + $pattern) | Select-Object -First 1
         if (!$line -or $line -cnotin $recorded) { throw "Missing matching console/file log: $pattern" }
     }
@@ -77,6 +78,18 @@ try {
         throw 'Missing second client summary or immediate error'
     }
     Write-Output 'PASS: summary counts, per-client I/O and immediate errors'
+
+    Invoke-IoTests 'AsyncClientDispatch.MixedWriteBecomesVisibleOnlyAfterRemoteSuccess:AsyncClientDispatch.RemoteWriteErrorLeavesLocalDataUnpublished'
+    $console = Get-Content -LiteralPath $stdout -Encoding UTF8
+    if ($console -match '\[Client\.LocalWriteback\] (READ|WRITE) .*result=OK') { throw 'Unexpected client details in summary mode' }
+    $clientSummary = @($console -match '\[Client\.IO\] ')
+    if ($clientSummary.Count -ne 2) { throw 'Expected one successful client read and write summary' }
+    foreach ($operation in 'READ', 'WRITE') {
+        if (!($clientSummary -match "\[Client\.IO\] $operation export=F .* requests=1 bytes=1024 local_bytes=512 remote_bytes=512")) {
+            throw "Wrong client summary for $operation"
+        }
+    }
+    Write-Output 'PASS: client window counts logical requests and splits local and remote bytes'
 
     [IO.File]::Delete($logFile)
     $env:SHAREDDISKTEST_LOG_IO = '0'

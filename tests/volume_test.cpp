@@ -176,14 +176,6 @@ class VolumeTest : public testing::Test {
 protected:
     explicit VolumeTest(size_t capacity = LRUCache::defaultCapacity) : cacheCapacity(capacity) {}
 
-    static void SetUpTestSuite() {
-        wchar_t logs[2]{};
-        if (GetEnvironmentVariableW(L"SHAREDDISKTEST_TEST_LOGS", logs, 2) == 1 && logs[0] == L'1') {
-            static const bool initialized = logging::initialize(L"mini-server.log", false, true);
-            ASSERT_TRUE(initialized);
-        }
-    }
-
     void SetUp() override {
         static unsigned nextDirectory = 0;
         const auto name = L"shareddisk-test-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
@@ -347,7 +339,7 @@ TEST_F(VolumeTest, SuperPublishesOfflineAndKeepsItsOriginalParentAcrossRestart) 
         EXPECT_EQ(readDisk(ordinary, prefix, baseSize), baseContents());
         ASSERT_EQ(ordinary.request(nbd::finishSession, 0, nullptr, 0), 0u);
         auto newMount = reconnectFrom();
-        EXPECT_EQ(readDisk(newMount, prefix, baseSize), baseContents());
+        EXPECT_EQ(readDisk(newMount, prefix, sector), Bytes(sector, 0xa1));
         ASSERT_EQ(newMount.request(nbd::finishSession, 0, nullptr, 0), 0u);
     }
     startServer();
@@ -370,7 +362,6 @@ TEST_F(VolumeTest, SuperPublishesOfflineAndKeepsItsOriginalParentAcrossRestart) 
     const auto child = catalog.create(firstIp, L"工具");
     EXPECT_EQ(child.parentId, 1u);
     EXPECT_EQ(child.name, L"工具_2");
-    startServer();
     auto ordinary = connectFrom(secondIp);
     EXPECT_EQ(readDisk(ordinary, prefix, sector), Bytes(sector, 0xa1));
     EXPECT_EQ(readDisk(ordinary, prefix + sector, sector), Bytes(sector, 0xb2));
@@ -551,15 +542,13 @@ TEST_F(VolumeTest, FragmentedWritesLetOtherClientsProgressAndDiscardIncompletePa
         client.write(replacement.data() + 37, replacement.size() - 37);
         ASSERT_EQ(readSuccessCookie(client), 11u);
 
-        // 第二个 WRITE 的正文只发送一半便断开。第一次已确认的修改应保留。
+        // 第二个 WRITE 的正文只发送一半便断开。已确认的普通回写也随连接清除。
         sendBytes(client, requestHeader(nbd::write, 12, prefix + sector, sector));
         client.write(replacement.data(), sector / 2);
     }
     auto reconnected = reconnectFrom();
-    Bytes expected = baseContents();
-    std::copy(replacement.begin(), replacement.end(), expected.begin());
-    EXPECT_EQ(readDisk(reconnected, prefix, baseSize), expected);
-    expectIndex(writeback(firstIp, ".rpi"), {prefix, prefix + sector});
+    EXPECT_EQ(readDisk(reconnected, prefix, baseSize), baseContents());
+    expectIndex(writeback(firstIp, ".rpi"), {});
 }
 
 TEST_F(VolumeTest, DrainsAcceptedReadWhenClientClosesOnlyItsSendSide) {
@@ -604,18 +593,34 @@ TEST_F(VolumeTest, IndexFailureIsRolledBack) {
               Bytes(baseContents().begin() + 6 * sector, baseContents().begin() + 7 * sector));
 }
 
-TEST_F(VolumeTest, KeepsWritebackAfterTransportLossAndManualDisconnect) {
+TEST_F(VolumeTest, DeletesOrdinaryWritebackAfterTransportLossAndManualDisconnect) {
+    auto other = connectFrom(secondIp);
+    writeSector(other, prefix, 0xaa);
+    const auto awaitDeletion = [this] {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (std::filesystem::exists(writeback(firstIp, ".rpi")) ||
+               std::filesystem::exists(writeback(firstIp, ".rpd"))) {
+            if (std::chrono::steady_clock::now() >= deadline) return false;
+            Sleep(5);
+        }
+        return true;
+    };
     {
         auto disk = connectFrom();
         writeSector(disk, prefix, 0xee);
-    } // Close the socket without DISC or FINISH.
+        const linger reset{1, 0};
+        ASSERT_EQ(setsockopt(disk.nativeSocket(), SOL_SOCKET, SO_LINGER,
+                             reinterpret_cast<const char*>(&reset), sizeof(reset)), 0);
+    } // TCP RST，没有 DISC 或 FINISH。
+    ASSERT_TRUE(awaitDeletion());
     {
         auto disk = reconnectFrom();
-        EXPECT_EQ(readDisk(disk, prefix, sector), Bytes(sector, 0xee));
+        EXPECT_EQ(readDisk(disk, prefix, baseSize), baseContents());
+        writeSector(disk, prefix, 0xff);
         EXPECT_EQ(disk.request(nbd::disconnect, 0, nullptr, 0), 0u);
     }
-    auto disk = reconnectFrom();
-    EXPECT_EQ(readDisk(disk, prefix, sector), Bytes(sector, 0xee));
+    ASSERT_TRUE(awaitDeletion());
+    EXPECT_EQ(readDisk(other, prefix, sector), Bytes(sector, 0xaa));
 }
 
 TEST_F(VolumeTest, FinishDeletesOnlyTheRequestingClientsWriteback) {

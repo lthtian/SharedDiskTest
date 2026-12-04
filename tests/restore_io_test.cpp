@@ -127,7 +127,32 @@ TEST_F(RestoreIoTest, FailedParentRegistrationLeavesNoPartialPairAndCanRetry) {
     EXPECT_EQ(execute(port, view, nbd::write, prefix, data), 0u);
 }
 
-TEST_F(RestoreIoTest, ExportSnapshotPublishesOfflineAndReopensPendingParent) {
+TEST_F(RestoreIoTest, OrdinaryDisconnectDropsFilesAfterLastIoAndRemountsClean) {
+    const std::string ip = "127.0.0.1";
+    Exports exports("F", path(L""), [] { return std::make_unique<FilledVolume>(); });
+    auto owner = std::make_shared<int>(1);
+    auto view = exports.attach("F", ip, owner);
+    ASSERT_TRUE(view);
+    Bytes data(sector, 0xab);
+    {
+        DiskPort port;
+        ASSERT_EQ(execute(port, view, nbd::write, prefix, data), 0u);
+    }
+    owner.reset();
+    auto nextOwner = std::make_shared<int>(2);
+    EXPECT_FALSE(exports.attach("F", ip, nextOwner));
+    EXPECT_TRUE(std::filesystem::exists(path(L"127.0.0.1_F.rpd")));
+    view.reset();  // 模拟在途 I/O 释放最后一个视图引用，没有 FINISH_SESSION。
+    EXPECT_FALSE(std::filesystem::exists(path(L"127.0.0.1_F.rpd")));
+    EXPECT_FALSE(std::filesystem::exists(path(L"127.0.0.1_F.rpi")));
+    view = exports.attach("F", ip, nextOwner);
+    ASSERT_TRUE(view);
+    DiskPort port;
+    ASSERT_EQ(execute(port, view, nbd::read, prefix, data), 0u);
+    EXPECT_EQ(data, Bytes(sector, 0x44));
+}
+
+TEST_F(RestoreIoTest, NewMountUsesCurrentPointAndPendingSuperKeepsItsParent) {
     const std::string superIp = "127.0.0.1", ordinaryIp = "127.0.0.2";
     const auto catalogDirectory = path(L"");
     RestoreCatalog catalog(catalogDirectory);
@@ -148,30 +173,33 @@ TEST_F(RestoreIoTest, ExportSnapshotPublishesOfflineAndReopensPendingParent) {
         }
         ASSERT_EQ(catalog.create(superIp, L"工具").id, 1u);
 
-        // 普通客户机一直挂载，新挂载的超管也仍然使用本进程启动时的基础盘。
-        auto owner = std::make_shared<int>(0);
-        auto super = exports.attach("F", superIp, owner);
+        // 建点后，在用的普通挂载仍读基础盘；同一 IP 重新挂盘即可读到点 1。
         DiskPort disk;
-        for (const auto& view : {ordinary, super}) {
-            ASSERT_EQ(execute(disk, view, nbd::read, prefix, data), 0u);
-            EXPECT_EQ(data, Bytes(sector, 0x44));
-        }
+        ASSERT_EQ(execute(disk, ordinary, nbd::read, prefix, data), 0u);
+        EXPECT_EQ(data, Bytes(sector, 0x44));
         exports.finishSession(ordinaryIp, *ordinary, {ordinaryIp, exports.name(), 2, 0});
-    }
-    {
-        // 第一次重启采用点 1。超管新增第二扇区后直接断线，保留基于点 1 的私有回写。
-        Exports exports("F", catalogDirectory, source);
+        ordinary = exports.attach("F", ordinaryIp, ordinaryOwner);
+        ASSERT_TRUE(ordinary);
+        ASSERT_EQ(execute(disk, ordinary, nbd::read, prefix, data), 0u);
+        EXPECT_EQ(data, Bytes(sector, 0xa1));
+
+        // 超管上一轮回写已发布，新一轮也基于点 1。
         auto owner = std::make_shared<int>(0);
         auto super = exports.attach("F", superIp, owner);
-        DiskPort disk;
+        ASSERT_TRUE(super);
         ASSERT_EQ(execute(disk, super, nbd::read, prefix, data), 0u);
         EXPECT_EQ(data, Bytes(sector, 0xa1));
         data.assign(sector, 0xb2);
         ASSERT_EQ(execute(disk, super, nbd::write, prefix + sector, data), 0u);
+        catalog.use(0);
+        exports.finishSession(ordinaryIp, *ordinary, {ordinaryIp, exports.name(), 3, 0});
+        ordinary = exports.attach("F", ordinaryIp, ordinaryOwner);
+        ASSERT_TRUE(ordinary);
+        ASSERT_EQ(execute(disk, ordinary, nbd::read, prefix, data), 0u);
+        EXPECT_EQ(data, Bytes(sector, 0x44));
     }
-    catalog.use(0);
     {
-        // 第二次重启采用基础盘，但只有普通客户机跟随。超管的父点和私有数据都保留。
+        // 服务重启后，未发布的超管回写继续基于点 1，普通挂载使用基础盘。
         Exports exports("F", catalogDirectory, source);
         auto owner = std::make_shared<int>(0);
         auto super = exports.attach("F", superIp, owner);
