@@ -191,6 +191,13 @@ protected:
         const auto path = std::filesystem::temp_directory_path() / name;
         ASSERT_TRUE(std::filesystem::create_directory(path));
         directory = path;
+        startServer();
+    }
+
+    RestoreCatalog management() const { return RestoreCatalog(directory.wstring()); }
+
+    void startServer() {
+        server.reset();
         auto exports = std::make_shared<Exports>("F", directory.wstring(), prepareSource(directory), cacheCapacity);
 
         Socket listener(WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, nullptr, 0, WSA_FLAG_OVERLAPPED));
@@ -208,11 +215,9 @@ protected:
         server.reset();
         if (directory.empty()) return;
 
-        for (const char* ip : {firstIp, secondIp}) {
-            std::filesystem::remove(writeback(ip, ".rpi"));
-            std::filesystem::remove(writeback(ip, ".rpd"));
-        }
-        std::filesystem::remove(directory / L"base.bin");
+        // 这个用例独占的临时目录只含普通文件，包括新建的还原点。
+        for (const auto& file : std::filesystem::directory_iterator(directory))
+            std::filesystem::remove(file.path());
         EXPECT_TRUE(std::filesystem::remove(directory));
     }
 
@@ -315,6 +320,61 @@ private:
         return [path] { return std::make_unique<FileSource>(path); };
     }
 };
+
+TEST_F(VolumeTest, SuperPublishesOfflineAndKeepsItsOriginalParentAcrossRestart) {
+    auto catalog = management();
+    catalog.setSuperIp(firstIp);
+    {
+        // 已运行的服务仍把这个 IP 视为普通客户机。
+        auto disk = connectFrom();
+        writeSector(disk, prefix, 0x11);
+        ASSERT_EQ(disk.request(nbd::finishSession, 0, nullptr, 0), 0u);
+        EXPECT_FALSE(std::filesystem::exists(writeback(firstIp, ".rpd")));
+    }
+    startServer();
+    {
+        auto ordinary = connectFrom(secondIp);
+        {
+            auto super = connectFrom();
+            writeSector(super, prefix, 0xa1);
+            EXPECT_THROW(catalog.create(firstIp, L"工具"), std::exception);
+            ASSERT_EQ(super.request(nbd::finishSession, 0, nullptr, 0), 0u);
+        }
+        ASSERT_TRUE(std::filesystem::exists(writeback(firstIp, ".rpd")));
+        const auto point = catalog.create(firstIp, L"工具");
+        EXPECT_EQ(point.parentId, 0u);
+        EXPECT_FALSE(std::filesystem::exists(writeback(firstIp, ".rpi")));
+        EXPECT_EQ(readDisk(ordinary, prefix, baseSize), baseContents());
+        ASSERT_EQ(ordinary.request(nbd::finishSession, 0, nullptr, 0), 0u);
+        auto newMount = reconnectFrom();
+        EXPECT_EQ(readDisk(newMount, prefix, baseSize), baseContents());
+        ASSERT_EQ(newMount.request(nbd::finishSession, 0, nullptr, 0), 0u);
+    }
+    startServer();
+    {
+        auto super = connectFrom();
+        EXPECT_EQ(readDisk(super, prefix, sector), Bytes(sector, 0xa1));
+        writeSector(super, prefix + sector, 0xb2);
+    } // 直接断开，模拟没有发出 FINISH_SESSION 的客户机。
+    catalog.use(0);
+    startServer();
+    {
+        auto ordinary = connectFrom(secondIp);
+        EXPECT_EQ(readDisk(ordinary, prefix, baseSize), baseContents());
+        ASSERT_EQ(ordinary.request(nbd::finishSession, 0, nullptr, 0), 0u);
+        auto super = connectFrom();
+        EXPECT_EQ(readDisk(super, prefix, sector), Bytes(sector, 0xa1));
+        EXPECT_EQ(readDisk(super, prefix + sector, sector), Bytes(sector, 0xb2));
+        ASSERT_EQ(super.request(nbd::finishSession, 0, nullptr, 0), 0u);
+    }
+    const auto child = catalog.create(firstIp, L"工具");
+    EXPECT_EQ(child.parentId, 1u);
+    EXPECT_EQ(child.name, L"工具_2");
+    startServer();
+    auto ordinary = connectFrom(secondIp);
+    EXPECT_EQ(readDisk(ordinary, prefix, sector), Bytes(sector, 0xa1));
+    EXPECT_EQ(readDisk(ordinary, prefix + sector, sector), Bytes(sector, 0xb2));
+}
 
 TEST_F(FileVolumeTest, ReadsAcrossSyntheticHeaderOverlappedBaseAndPrivateOverlay) {
     auto disk = connectFrom();

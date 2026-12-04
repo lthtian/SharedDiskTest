@@ -1,19 +1,8 @@
 #pragma once
 #include "base_volume.hpp"
-#include "lru_cache.h"
-#include <mutex>
+#include "restore_view.hpp"
+#include <functional>
 #include <winioctl.h>
-
-// RPI 的每项是虚拟磁盘上的字节区间 [begin, end)，包含起点，排除终点。
-struct ByteRange {
-    uint64_t begin;
-    uint64_t end;
-
-    friend std::ostream& operator<<(std::ostream& out, ByteRange range) {
-        return out << '[' << range.begin << ',' << range.end << ')';
-    }
-};
-static_assert(sizeof(ByteRange) == 16, "RPI uses pairs of little-endian uint64 offsets");
 
 inline void markForDeletion(HANDLE file, bool remove) {
     FILE_DISPOSITION_INFO info{};
@@ -23,11 +12,11 @@ inline void markForDeletion(HANDLE file, bool remove) {
     }
 }
 
-inline HANDLE createOverlayFile(const std::wstring& path) {
+inline HANDLE openOverlayFile(const std::wstring& path, DWORD disposition) {
     auto file = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE, FILE_SHARE_READ,
-                            nullptr, CREATE_NEW, FILE_FLAG_OVERLAPPED, nullptr);
+                            nullptr, disposition, FILE_FLAG_OVERLAPPED, nullptr);
     if (file == INVALID_HANDLE_VALUE) {
-        throwLastWin32Error("create writeback file (an existing file is never overwritten)");
+        throwLastWin32Error("open writeback file");
     }
     return file;
 }
@@ -35,23 +24,20 @@ inline HANDLE createOverlayFile(const std::wstring& path) {
 class VolumeView {
 public:
     VolumeView(std::unique_ptr<VolumeSource> source, const std::wstring& path,
-               std::shared_ptr<LRUCache> lruCache, CacheSourceId privateSource)
-        : base(std::move(source)), cache(std::move(lruCache)), writebackSource(privateSource) {
-        LOG >> "initialize files stem=" >> path;
-        data.value = createOverlayFile(path + L".rpd");
-        LOG >> "created RPD stem=" >> path;
-        try {
-            // RPD 直接使用虚拟盘偏移，稀疏标记让未写入的大段空洞节省磁盘空间。
-            initializeDiskControl(data.value, FSCTL_SET_SPARSE);
-            LOG >> "enabled sparse RPD stem=" >> path;
-            index.value = createOverlayFile(path + L".rpi");
-            LOG >> "created empty RPI stem=" >> path;
-        } catch (...) {
-            markForDeletion(data.value, true);
-            LOG >> "initialization rollback marked RPD for deletion stem=" >> path;
-            throw;
-        }
+               std::shared_ptr<LRUCache> lruCache, CacheSourceId privateSource,
+               std::shared_ptr<RestoreView> restore = {}, std::function<void()> onFirstWrite = {},
+               bool resume = false)
+        : base(std::move(source)), cache(std::move(lruCache)), writebackSource(privateSource),
+          stem(path), restore(std::move(restore)), onFirstWrite(std::move(onFirstWrite)) {
+        if (!privateSource || privateSource >= RestoreView::cacheNamespace)
+            throw std::runtime_error("invalid private cache source");
+        if (this->restore && !this->restore->ranges.empty() && this->restore->ranges.back().end > size())
+            throw std::runtime_error("restore view exceeds exported disk");
+        if (resume) resumeOverlay();
+        else if (!this->onFirstWrite) createOverlay();
     }
+
+    ~VolumeView() { cache->clear(writebackSource); }
 
     uint64_t size() const { return base.size(); }
 
@@ -60,6 +46,7 @@ public:
         if (!healthy) {
             throw std::runtime_error("writeback requires inspection");
         }
+        if (data.value == INVALID_HANDLE_VALUE) return; // 超管只读挂载时尚无临时文件。
         // 收到客户机的 FLUSH 后，先刷回写数据，再刷区间索引。
         if (!FlushFileBuffers(data.value)) {
             throwLastWin32Error("flush RPD");
@@ -98,6 +85,36 @@ public:
 
 private:
     friend class VolumeIo;
+
+    void createOverlay() {
+        // 先记父点。进程在新建两个空文件之间退出时，启动恢复仍能识别这轮回写。
+        if (onFirstWrite) onFirstWrite();
+        Handle rpd{openOverlayFile(stem + L".rpd", CREATE_NEW)};
+        Handle rpi{INVALID_HANDLE_VALUE};
+        try {
+            initializeDiskControl(rpd.value, FSCTL_SET_SPARSE);
+            rpi.value = openOverlayFile(stem + L".rpi", CREATE_NEW);
+        } catch (...) {
+            if (rpi.value != INVALID_HANDLE_VALUE) markForDeletion(rpi.value, true);
+            markForDeletion(rpd.value, true);
+            throw;
+        }
+        data.value = std::exchange(rpd.value, INVALID_HANDLE_VALUE);
+        index.value = std::exchange(rpi.value, INVALID_HANDLE_VALUE);
+        LOG >> "created writeback files stem=" >> stem;
+    }
+
+    void resumeOverlay() {
+        data.value = openOverlayFile(stem + L".rpd", OPEN_EXISTING);
+        ranges = readWritebackRanges(stem + L".rpi");
+        LARGE_INTEGER length{};
+        if (!GetFileSizeEx(data.value, &length)) throwLastWin32Error("get writeback length");
+        if (!ranges.empty() && (ranges.back().end > size() ||
+                                ranges.back().end > static_cast<uint64_t>(length.QuadPart)))
+            throw std::runtime_error("writeback range exceeds disk or data file");
+        index.value = openOverlayFile(stem + L".rpi", OPEN_EXISTING);
+        LOG >> "resumed writeback files stem=" >> stem >> " ranges=" >> ranges.size();
+    }
     // 找到包含 pos 的区间，或排在 pos 后面的第一个区间。
     std::vector<ByteRange>::const_iterator nextRange(uint64_t pos) const {
         return std::lower_bound(ranges.begin(), ranges.end(), pos,
@@ -140,11 +157,15 @@ private:
     BaseVolume base;
     std::shared_ptr<LRUCache> cache;        // 所有客户机及基础卷共用的缓存。
     const CacheSourceId writebackSource; // 本次私有回写的缓存标识，重连时随视图复用。
+    std::wstring stem;                   // 此客户机回写文件的共同路径前缀。
+    std::shared_ptr<RestoreView> restore; // 挂盘时固定的还原点视图，可为空。
+    std::function<void()> onFirstWrite;   // 首次创建超管回写时登记父点。
     Handle data{INVALID_HANDLE_VALUE};
     Handle index{INVALID_HANDLE_VALUE};
     // 按起点排序的内存索引，重叠和相邻区间均已合并。
     std::vector<ByteRange> ranges;
     bool healthy = true;
-    std::once_flag bindOnce;            // 首次请求时将该视图的文件句柄关联到磁盘端口。
-    std::exception_ptr bindError;       // 保留关联失败结果，防止重试已部分关联的句柄。
+    std::once_flag bindBaseOnce;        // 基础卷在首次请求时关联。
+    std::once_flag bindOverlayOnce;     // 临时文件在创建或重开后关联。
+    std::exception_ptr bindOverlayError; // 保留部分关联失败，避免重试同一组句柄。
 };

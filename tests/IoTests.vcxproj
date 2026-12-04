@@ -49,6 +49,11 @@
     <ClCompile Include="client_iocp_test.cpp" />
     <ClCompile Include="..\src\Client\nbd_transport.cpp" />
     <ClCompile Include="volume_test.cpp" />
+    <ClCompile Include="restore_catalog_test.cpp" />
+    <ClCompile Include="restore_ranges_test.cpp" />
+    <ClCompile Include="restore_io_test.cpp" />
+    <ClCompile Include="..\src\Server\exports.cpp" />
+    <ClCompile Include="..\src\Server\restore_catalog.cpp" />
     <ClCompile Include="lru_cache_test.cpp" />
     <ClCompile Include="disk_port_test.cpp" />
     <ClCompile Include="nbd_queue_test.cpp" />

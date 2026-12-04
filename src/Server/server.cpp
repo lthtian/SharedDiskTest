@@ -2,6 +2,7 @@
 #include "raw_volume.hpp"
 #include "lru_cache.h"
 #include <charconv>
+#include <iostream>
 
 static constexpr logging::Module LOG{"Server.NBD"};
 
@@ -21,6 +22,71 @@ static std::wstring driveName(std::wstring drive) {
         throw std::runtime_error("invalid drive letter");
     }
     return drive;
+}
+
+static std::wstring imageDirectory(const std::wstring& drive) {
+    return driveName(drive) + L"\\kimage_test";
+}
+
+static RestorePointId parsePointId(const wchar_t* value) {
+    const auto text = logging::utf8(value);
+    RestorePointId id = 0;
+    const auto end = text.data() + text.size();
+    const auto parsed = std::from_chars(text.data(), end, id);
+    if (parsed.ec != std::errc{} || parsed.ptr != end)
+        throw std::runtime_error("expected a restore point ID (0 selects the base)");
+    return id;
+}
+
+// 控制台直接输出 Unicode，重定向到文件时使用 UTF-8。
+static void printResult(const std::wstring& text) {
+    const HANDLE output = GetStdHandle(STD_OUTPUT_HANDLE);
+    DWORD mode = 0, written = 0;
+    if (GetConsoleMode(output, &mode)) {
+        if (!WriteConsoleW(output, text.data(), static_cast<DWORD>(text.size()), &written, nullptr))
+            throwLastWin32Error("write command result");
+    } else {
+        std::cout << logging::utf8(text);
+    }
+}
+
+// 管理命令只操作还原点目录，执行完成后退出。
+static void manageRestorePoints(int argc, wchar_t** argv) {
+    const char* usage = "usage: mini-server set-super-ip <IPv4> | points list | points use <ID> | "
+                        "points create <IPv4> <name>  [--writeback D:]";
+    std::wstring drive = L"D:";
+    if (argc >= 4 && std::wstring_view(argv[argc - 2]) == L"--writeback") {
+        drive = driveName(argv[argc - 1]);
+        argc -= 2;
+    }
+    if (std::wstring_view(argv[1]) == L"set-super-ip") {
+        if (argc != 3) throw std::runtime_error(usage);
+        RestoreCatalog(imageDirectory(drive)).setSuperIp(logging::utf8(argv[2]));
+        LOG >> "configured super_ip=" >> argv[2];
+        return;
+    }
+    if (argc < 3) throw std::runtime_error(usage);
+    const std::wstring_view operation = argv[2];
+    if (operation == L"list" && argc == 3) {
+        const auto config = RestoreCatalog(imageDirectory(drive)).load();
+        std::wostringstream list;
+        list << L"super_ip=" << std::wstring(config.superIp.begin(), config.superIp.end())
+             << L" current_point=" << config.currentPointId << L'\n';
+        for (const auto& point : config.points) {
+            list << L"id=" << point.id << L" parent=" << point.parentId << L" name=" << point.name << L'\n';
+        }
+        printResult(list.str());
+    } else if (operation == L"use" && argc == 4) {
+        const auto id = parsePointId(argv[3]);
+        RestoreCatalog(imageDirectory(drive)).use(id);
+        LOG >> "configured current_point=" >> id;
+    } else if (operation == L"create" && argc == 5) {
+        const auto point = RestoreCatalog(imageDirectory(drive)).create(logging::utf8(argv[3]), argv[4]);
+        printResult(L"created current_point=" + std::to_wstring(point.id) + L" parent=" +
+                    std::to_wstring(point.parentId) + L" name=" + point.name + L"\n");
+    } else {
+        throw std::runtime_error(usage);
+    }
 }
 
 static size_t parseCacheBytes(std::string_view value) {
@@ -53,7 +119,7 @@ static std::shared_ptr<Exports> openExport(const wchar_t* source, const wchar_t*
         throw std::runtime_error("source and writeback refer to the same volume");
     }
 
-    const auto directory = target + L"\\kwrite_test";
+    const auto directory = imageDirectory(target);
     constexpr logging::Module exportLog{"Server.Export"};
     exportLog >> "initialize source=" >> drive >> " writeback=" >> directory >> " cache_limit_bytes=" >> cacheBytes;
     // 将打开真实卷的方式交给 Exports，由它在创建视图时取得各自的只读句柄。
@@ -64,6 +130,10 @@ static std::shared_ptr<Exports> openExport(const wchar_t* source, const wchar_t*
 int wmain(int argc, wchar_t** argv) {
     logging::initialize(L"mini-server.log", false, true);
     try {
+        if (argc >= 2 && (std::wstring_view(argv[1]) == L"points" || std::wstring_view(argv[1]) == L"set-super-ip")) {
+            manageRestorePoints(argc, argv);
+            return 0;
+        }
         const char* usage = "usage: mini-server <bind-ipv4> <port> --source F: --writeback D: [--cache-mib N]";
         const bool withCacheSize = argc == 9 && std::wstring_view(argv[7]) == L"--cache-mib";
         if ((argc != 7 && !withCacheSize) || std::wstring_view(argv[3]) != L"--source" ||
@@ -75,8 +145,6 @@ int wmain(int argc, wchar_t** argv) {
         Winsock runtime;
         const std::wstring ip(argv[1]), port(argv[2]);
         const auto address = endpoint(logging::utf8(ip).c_str(), logging::utf8(port).c_str());
-        const auto exports = openExport(argv[4], argv[6], cacheBytes);
-
         Socket listener(WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, nullptr, 0, WSA_FLAG_OVERLAPPED));
         BOOL exclusive = TRUE;
         setsockopt(listener.fd, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&exclusive), sizeof(exclusive));
@@ -87,6 +155,7 @@ int wmain(int argc, wchar_t** argv) {
             throw std::runtime_error("listen failed");
         }
         if (!stopEvent.value) throw std::runtime_error("create shutdown event failed");
+        const auto exports = openExport(argv[4], argv[6], cacheBytes);
         NbdServer server(std::move(listener), exports);
         if (!SetConsoleCtrlHandler(stopServer, TRUE)) throwLastWin32Error("set shutdown handler");
         LOG >> "ready: listen=" >> ip >> ':' >> port >> " export=" >> exports->name() >> " bytes=" >> exports->size();

@@ -7,6 +7,11 @@
   </ItemGroup>
   <ItemGroup>
     <ClInclude Include="lru_cache.h" />
+    <ClCompile Include="exports.cpp" />
+    <ClCompile Include="restore_catalog.cpp" />
+    <ClInclude Include="restore_catalog.hpp" />
+    <ClInclude Include="restore_ranges.hpp" />
+    <ClInclude Include="restore_view.hpp" />
     <ClCompile Include="lru_cache.cpp" />
     <ClInclude Include="..\Common\net.hpp">
       <Filter>Common</Filter>

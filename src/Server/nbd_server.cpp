@@ -237,7 +237,7 @@ private:
             if (request->op == nbd::finishSession) {
                 disk.runBlocking([self, request, done] {
                     try {
-                        self->exports->discard(self->peer, *self->view, request->context);
+                        self->exports->finishSession(self->peer, *self->view, request->context);
                         done(0);
                     } catch (const std::exception& e) {
                         LOG.error() >> "cleanup " >> request->context >> " error=" >> e.what();
@@ -258,8 +258,13 @@ private:
         requests.complete(request);
         if (request->op == nbd::finishSession) {
             inputEnded = !error;
-            writeback = error ? "cleanup_failed" : "deleted";
-            if (!error) reason = "clean_finish";
+            if (error) {
+                writeback = "cleanup_failed";
+            } else {
+                reason = "clean_finish";
+                writeback = exports->isSuper(peer) ? "retained" : "deleted";
+                view.reset(); // 回应卸盘前释放超管的临时文件，离线后即可建点。
+            }
         }
         queueReply(request, error);
         dispatchReady();
@@ -301,7 +306,7 @@ private:
         requests.clear();
         replies.clear();
         summary.finish();
-        if (view)
+        if (!name.empty())
             LOG >> "disconnected ip=" >> peer >> " peer_port=" >> port >> " export=" >> name
                 >> " reason=" >> reason >> " writeback=" >> writeback;
     }

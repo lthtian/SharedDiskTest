@@ -227,25 +227,48 @@ private:
             finish(22);
             return;
         }
-        std::call_once(view->bindOnce, [this] {
-            try {
-                port.associate(view->data.value);
-                port.associate(view->index.value);
-                const HANDLE source = view->base.backing().overlappedHandle();
-                if (source != INVALID_HANDLE_VALUE) port.associate(source);
-            } catch (...) {
-                view->bindError = std::current_exception();
-            }
-        });
-        if (view->bindError) std::rethrow_exception(view->bindError);
-
         if (operation == nbd::flush) {
             background([this] { view->flush(); }, &VolumeIo::succeed);
         } else if (operation == nbd::read) {
+            bindReadSources();
             readNext();
+        } else if (data.empty()) {
+            succeed();
+        } else if (view->data.value == INVALID_HANDLE_VALUE) {
+            background([this] { view->createOverlay(); }, &VolumeIo::prepareWrite);
         } else {
             prepareWrite();
         }
+    }
+
+    void bindOverlay() {
+        std::call_once(view->bindOverlayOnce, [this] {
+            try {
+                port.associate(view->data.value);
+                port.associate(view->index.value);
+            } catch (...) {
+                view->bindOverlayError = std::current_exception();
+            }
+        });
+        if (view->bindOverlayError) std::rethrow_exception(view->bindOverlayError);
+    }
+
+    void bindReadSources() {
+        std::call_once(view->bindBaseOnce, [this] {
+            const HANDLE file = view->base.backing().overlappedHandle();
+            if (file != INVALID_HANDLE_VALUE) port.associate(file);
+        });
+        if (view->data.value != INVALID_HANDLE_VALUE) bindOverlay();
+        auto restore = view->restore.get();
+        if (!restore) return;
+        std::call_once(restore->bindOnce, [this, restore] {
+            try {
+                for (const auto& entry : restore->files) port.associate(entry.second.value);
+            } catch (...) {
+                restore->bindError = std::current_exception();
+            }
+        });
+        if (restore->bindError) std::rethrow_exception(restore->bindError);
     }
 
     void file(bool write, HANDLE handle, uint64_t offset, void* buffer, DWORD length, NextCb next) {
@@ -274,33 +297,60 @@ private:
         });
     }
 
+    // 依次取私有回写、还原点、基础卷的区间边界；读取不会跨过所选来源。
+    void locateRead(uint64_t offset, uint64_t& end) {
+        sourceOffset = offset;
+        const auto range = view->nextRange(offset);
+        if (range != view->ranges.end()) {
+            if (range->begin <= offset) {
+                end = std::min(end, range->end);
+                readSource = view->writebackSource;
+                readFile = view->data.value;
+                return;
+            }
+            end = std::min(end, range->begin);
+        }
+        const uint64_t pointId = view->restore ? view->restore->sourceAt(offset, end) : 0;
+        if (pointId) {
+            readSource = RestoreView::cacheNamespace | pointId;
+            readFile = view->restore->files.at(pointId).value;
+            return;
+        }
+        readSource = LRUCache::baseSource;
+        readFile = view->base.backing().overlappedHandle();
+        if (offset < BaseVolume::partitionOffset) end = std::min(end, BaseVolume::partitionOffset);
+        else sourceOffset -= BaseVolume::partitionOffset;
+    }
+
     void readNext() {
         const uint64_t end = start + data.size();
         while (position < end) {
             const uint64_t offset = position;
-            const auto range = view->nextRange(offset);
-            const bool covered = range != view->ranges.end() && range->begin <= offset;
             uint64_t stop = end;
-            if (range != view->ranges.end()) stop = std::min(stop, covered ? range->end : range->begin);
-            if (!covered && offset < BaseVolume::partitionOffset)
-                stop = std::min(stop, BaseVolume::partitionOffset);
+            locateRead(offset, stop);
             const auto length = static_cast<DWORD>(stop - offset);
             auto* output = data.data() + (offset - start);
-            if (!covered && offset < BaseVolume::partitionOffset) {
+            if (readSource == LRUCache::baseSource && offset < BaseVolume::partitionOffset) {
                 view->base.readHeader(offset, output, length);
                 request.io.headerBytes += length;
                 LOG.trace() >> "READ " >> request >> " source=synthetic_header offset=" >> offset >> " bytes=" >> length;
                 position = stop;
                 continue;
             }
-            readSource = covered ? view->writebackSource : LRUCache::baseSource;
-            sourceOffset = covered ? offset : offset - BaseVolume::partitionOffset;
             const auto span = view->cache->read(readSource, sourceOffset, output, length);
             readLength = static_cast<DWORD>(span.length());
             position += readLength;
-            auto& sourceBytes = covered ? request.io.writebackBytes : request.io.baseBytes;
-            sourceBytes += readLength;
-            LOG.trace() >> "READ " >> request >> " source=" >> (covered ? "RPD" : "base") >> " offset=" >> offset
+            const char* sourceName = "base";
+            if (readSource == LRUCache::baseSource) {
+                request.io.baseBytes += readLength;
+            } else if (readSource == view->writebackSource) {
+                request.io.writebackBytes += readLength;
+                sourceName = "RPD";
+            } else {
+                request.io.restoreBytes += readLength;
+                sourceName = "restore";
+            }
+            LOG.trace() >> "READ " >> request >> " source=" >> sourceName >> " source_id=" >> readSource >> " offset=" >> offset
                         >> " source_offset=" >> sourceOffset >> " bytes=" >> readLength >> " cache=" >> (span.isHit() ? "hit" : "miss");
             if (span.isHit()) {
                 request.io.cacheHitBytes += readLength;
@@ -313,12 +363,11 @@ private:
     }
 
     void readCacheMiss(uint8_t* output) {
-        if (readSource == view->writebackSource) {
-            file(false, view->data.value, sourceOffset, output, readLength, &VolumeIo::cacheRead);
+        if (readSource != LRUCache::baseSource) {
+            file(false, readFile, sourceOffset, output, readLength, &VolumeIo::cacheRead);
             return;
         }
-        const HANDLE source = view->base.backing().overlappedHandle();
-        if (source == INVALID_HANDLE_VALUE) {
+        if (readFile == INVALID_HANDLE_VALUE) {
             background([this, output] { view->base.backing().read(sourceOffset, output, readLength); },
                        &VolumeIo::cacheRead);
             return;
@@ -326,7 +375,7 @@ private:
         // 真实卷的非缓冲读取需要对齐空间，读取成功后才填入响应和缓存。
         if (!aligned) aligned.reset(VirtualAlloc(nullptr, data.size(), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
         if (!aligned) throwLastWin32Error("allocate aligned volume buffer");
-        file(false, source, sourceOffset, aligned.get(), readLength, &VolumeIo::copyRawRead);
+        file(false, readFile, sourceOffset, aligned.get(), readLength, &VolumeIo::copyRawRead);
     }
 
     uint8_t* readOutput() { return data.data() + (position - start - readLength); }
@@ -342,7 +391,7 @@ private:
     }
 
     void prepareWrite() {
-        if (data.empty()) { succeed(); return; }
+        bindOverlay();
         const ByteRange added{start, start + data.size()};
         const auto first = view->nextRange(start);
         const bool covered = first != view->ranges.end() && first->begin <= start && added.end <= first->end;
@@ -438,7 +487,8 @@ private:
     DiskRequest& request;                   // 请求编号、对端和统计信息。
     std::function<void(uint32_t)> done;     // 通知网络层整笔 NBD 请求的结果。
     std::unique_ptr<void, FreePages> aligned; // 真实卷非缓冲读的对齐空间。
-    CacheSourceId readSource = LRUCache::baseSource; // 当前读取的基础卷或私有回写。
+    CacheSourceId readSource = LRUCache::baseSource; // 当前区间的缓存来源。
+    HANDLE readFile = INVALID_HANDLE_VALUE; // 当前区间对应的源卷、私有 RPD 或还原点 RPD。
     uint64_t sourceOffset = 0;              // 当前读取区间在对应来源中的起点。
     DWORD readLength = 0;                   // 当前命中或待补读的字节数。
     WritePhase phase = WritePhase::preparing; // 确定写入失败后需要恢复的文件。
