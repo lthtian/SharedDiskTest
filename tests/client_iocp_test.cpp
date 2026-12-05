@@ -33,7 +33,7 @@ public:
         dispatcher(64 * sector, false, true, local, summary, [this](uint16_t op, uint64_t offset, uint8_t* data,
             uint32_t length, std::function<void(uint32_t)> done) {
                 wire.push_back({op, offset, data, length, std::move(done)});
-            }) {}
+            }, &report) {}
 
     void enqueue(const WNBD_IO_REQUEST& req, Bytes& bytes) {
         dispatcher.enqueue(req, bytes.data(), bytes.size(), [this](WNBD_IO_RESPONSE response, uint32_t readBytes) {
@@ -51,11 +51,13 @@ public:
     const std::vector<Result>& completed() const { return results; }
     const std::vector<WireRequest>& pending() const { return wire; }
     uint64_t usedBytes() const { return local.usedBytes(); }
+    const ClientReport& statistics() const { return report; }
 
 private:
     LocalWriteback local;            // 当前挂盘的本地回写空间。
     const std::string exportName{"F"};  // 模拟挂盘名称。
     logging::IoSummary summary{exportName}; // 测试与实际挂盘共用的汇总入口。
+    ClientReport report;             // 从真实驱动请求分派路径产生的待发送统计。
     AsyncDispatch dispatcher;        // 经过与真实客户端相同的请求分派。
     std::vector<WireRequest> wire;   // 等待测试按指定顺序完成的网络请求。
     std::vector<Result> results;     // 交还驱动的次序及结果。
@@ -81,6 +83,28 @@ TEST(AsyncClientDispatch, MatchesTwoOutstandingReadsToTheirDriverHandles) {
     EXPECT_EQ(probe.completed()[1].handle, 50u);
     EXPECT_EQ(first, Bytes(sector, 0xa1));
     EXPECT_EQ(second, Bytes(2 * sector, 0xb2));
+}
+
+TEST(AsyncClientDispatch, ReportsLocalOnlyAndSplitIoOncePerDriverRequest) {
+    DispatchProbe probe(sector);
+    Bytes data(2 * sector);
+    probe.enqueue(diskRequest(WnbdReqTypeWrite, 1, 0, 1), data);
+    probe.enqueue(diskRequest(WnbdReqTypeRead, 2, 0, 1), data);
+    ASSERT_TRUE(probe.pending().empty());
+    probe.enqueue(diskRequest(WnbdReqTypeRead, 3, 0, 2), data);
+    ASSERT_EQ(probe.pending().size(), 1u);
+    probe.finish(0);
+    probe.enqueue(diskRequest(WnbdReqTypeFlush, 4, 0, 0), data);
+    probe.finish(0);
+    probe.enqueue(diskRequest(WnbdReqTypeRead, 5, 64, 1), data);
+    ClientReport decoded;
+    ASSERT_TRUE(ClientReport::decode(probe.statistics().encode(), decoded));
+    EXPECT_EQ(decoded.read.latency.count(), 2u);
+    EXPECT_EQ(decoded.read.bytes, 3u * sector);
+    EXPECT_EQ(decoded.read.localBytes, 2u * sector);
+    EXPECT_EQ(decoded.write.localBytes, sector);
+    EXPECT_EQ(decoded.flush.latency.count(), 1u);
+    EXPECT_EQ(decoded.errors, 1u);
 }
 
 TEST(AsyncClientDispatch, MixedWriteBecomesVisibleOnlyAfterRemoteSuccess) {
@@ -233,6 +257,24 @@ TEST(ClientNbdTransport, MatchesFragmentedReverseRepliesAndDrainsCancelledRead) 
         EXPECT_EQ(completed, (std::vector<unsigned>{2, 1}));
         EXPECT_EQ(first, Bytes(sector, 0xa1));
         EXPECT_EQ(second, Bytes(2 * sector, 0xb2));
+
+        ClientReport batch;
+        batch.write.latency.record(100);
+        batch.write.bytes = batch.write.localBytes = sector;
+        auto body = batch.encode();
+        bool reported = false;
+        transport.submit(nbd::reportStats, 0, body.data(), ClientReport::wireSize,
+                         [&](uint32_t error) { EXPECT_EQ(error, 0u); reported = true; });
+        Bytes reportFrame(28 + ClientReport::wireSize);
+        pumpBytes(transport, port.value, reportFrame.size());
+        peer.read(reportFrame.data(), reportFrame.size());
+        EXPECT_EQ(number(reportFrame.data() + 6, 2), nbd::reportStats);
+        EXPECT_TRUE(std::equal(body.begin(), body.end(), reportFrame.begin() + 28));
+        Bytes ack;
+        put(ack, nbd::replyMagic, 4); put(ack, 0, 4); put(ack, number(reportFrame.data() + 8, 8), 8);
+        sendBytes(peer, ack);
+        drain(transport, port.value);
+        EXPECT_TRUE(reported);
 
         // 结束会话的同步交换与异步读写复用同一个 socket。
         uint8_t marker = 0x7d;

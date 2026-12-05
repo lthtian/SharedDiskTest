@@ -1,5 +1,6 @@
 #pragma once
 #include "disk_io.hpp"
+#include "latency.hpp"
 #include <deque>
 #include <memory>
 
@@ -10,6 +11,9 @@ struct NbdRequest {
     uint32_t length;      // 报文指定的数据长度。
     uint32_t error;       // 接收时检查出的协议错误，0 表示合法。
     Bytes data;           // 本请求独立持有的读写数据。
+    IoClock::time_point received = IoClock::now(); // 完整请求头至回复发送完成。
+
+    bool isDiskIo() const { return op == nbd::read || op == nbd::write || op == nbd::flush; }
 };
 
 using Request = std::shared_ptr<NbdRequest>;

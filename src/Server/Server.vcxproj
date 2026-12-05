@@ -41,6 +41,10 @@
     <ClInclude Include="restore_ranges.hpp" />
     <ClInclude Include="restore_view.hpp" />
     <ClCompile Include="nbd_server.cpp" />
+    <ClCompile Include="server_stats.cpp" />
+    <ClInclude Include="server_stats.hpp" />
+    <ClInclude Include="..\Common\client_report.hpp" />
+    <ClInclude Include="..\Common\latency.hpp" />
     <ClCompile Include="network_port.cpp" />
     <ClCompile Include="disk_port.cpp" />
     <ClCompile Include="lru_cache.cpp" />

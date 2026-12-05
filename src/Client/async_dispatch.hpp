@@ -12,9 +12,9 @@ public:
     using DoneCb = std::function<void(WNBD_IO_RESPONSE, uint32_t)>;
 
     AsyncDispatch(uint64_t diskSize, bool readOnly, bool flushSupported, LocalWriteback& local,
-                  logging::IoSummary& summary, SubmitCb submit)
+                  logging::IoSummary& summary, SubmitCb submit, ClientReport* report = nullptr)
         : diskSectors(diskSize / LocalWriteback::sectorSize), readOnly(readOnly), flushSupported(flushSupported),
-          local(local), summary(summary), submit(std::move(submit)) {}
+          local(local), summary(summary), submit(std::move(submit)), report(report) {}
 
     void enqueue(const WNBD_IO_REQUEST& req, uint8_t* data, size_t capacity, DoneCb done) {
         if (stopped) throw std::logic_error("dispatch after abort");
@@ -43,6 +43,7 @@ private:
         uint8_t* data;                                    // 外层持有到驱动回包完成。
         size_t capacity;                                  // 本笔请求可用的缓冲区大小。
         DoneCb done;                                      // 提交唯一一次驱动回包。
+        IoClock::time_point start = IoClock::now();       // 含本地排队和本笔所有远端区间。
         std::optional<LocalWriteback::Transfer> transfer; // 跨网络回复保留的本地回写状态。
     };
     using RequestPtr = std::shared_ptr<Request>;
@@ -140,10 +141,11 @@ private:
             response.Status.SenseKey = error == 22 ? 0x05 : 0x04;
             response.Status.ASC = error == 22 ? 0x24 : 0x44;
         }
+        const auto localBytes = request->transfer ? request->transfer->localBytes() : 0;
+        if (report) recordClientReport(*report, request->req, localBytes, error, request->start);
         if (request->reading() || request->writing()) {
-            const auto bytes = request->transfer ? request->transfer->localBytes() : 0;
-            if (local.enabled()) logLocalWritebackIo(local, request->req, bytes, error);
-            if (!error) recordClientIo(summary, request->req, bytes);
+            if (local.enabled()) logLocalWritebackIo(local, request->req, localBytes, error);
+            if (!error) recordClientIo(summary, request->req, localBytes);
         }
 
         const uint32_t readBytes = !error && request->reading() ? request->sectors() * LocalWriteback::sectorSize : 0;
@@ -159,6 +161,7 @@ private:
     LocalWriteback& local;           // 本次映射私有的内存回写。
     logging::IoSummary& summary;     // 本地与远端区间合为一笔驱动请求统计。
     SubmitCb submit;                 // 按 TCP 顺序投递远端区间。
+    ClientReport* report;            // 对端支持上报时累计整笔驱动请求。
     std::deque<RequestPtr> waiting;  // 被前序本地操作或 FUA 挡住的请求。
     size_t localReads = 0;           // 尚在读取同一本地回写视图的请求数。
     bool exclusive = false;          // 独占操作尚未完成。

@@ -61,7 +61,7 @@ public:
                    session.remoteDisk().supportsFlush(), session.localWriteback(), session.ioSummary(),
                    [this](uint16_t op, uint64_t offset, uint8_t* data, uint32_t size, NbdTransport::CompleteCb done) {
                        network.submit(op, offset, data, size, std::move(done));
-                   }) {
+                   }, session.remoteDisk().supportsStats() ? &session.pendingReport() : nullptr) {
         if (!CreateIoCompletionPort(adapter, port.value, deviceKey, 0))
             throwLastWin32Error("associate WNBD adapter with client completion port");
     }
@@ -71,6 +71,7 @@ public:
         if (ready) SetEvent(ready);
         for (;;) {
             try {
+                maybeReport();
                 if (network.idle() && !hasStage(Stage::forwarding)) session.endAsyncBatch(batch, true);
                 if (!detached) scheduleFetch();
                 if (detached && !hasStage(Stage::fetching) && !hasStage(Stage::replying) && network.idle()) break;
@@ -95,6 +96,21 @@ public:
     }
 
 private:
+    void maybeReport() {
+        if (failure || !session.remoteDisk().supportsStats() || !reportFrame.empty() || session.shuttingDown()) return;
+        const auto now = GetTickCount64();
+        if (!detached && now < reportDue) return;
+        reportDue = now + 1000;
+        if (!batch.owns_lock()) batch = session.beginAsyncBatch();
+        if (!batch.owns_lock()) return;
+        auto& pending = session.pendingReport();
+        if (pending.empty()) return;
+        reportFrame = pending.encode();
+        network.submit(nbd::reportStats, 0, reportFrame.data(), static_cast<uint32_t>(reportFrame.size()),
+                       [this](uint32_t) { reportFrame.clear(); });
+        pending = {};
+    }
+
     bool hasStage(Stage stage) const {
         return std::any_of(requests.begin(), requests.end(), [stage](const DriverRequest& r) { return r.stage == stage; });
     }
@@ -254,6 +270,8 @@ private:
     Handle port{createPort()};                      // 本次挂盘唯一的完成端口。
     std::array<DriverRequest, maxRequests> requests; // 固定槽位同时限制在途数量和数据缓冲。
     NbdTransport network;                           // NBD 收发与回复匹配。
+    Bytes reportFrame;                              // 统计报文在收发完成前保持有效。
+    ULONGLONG reportDue = GetTickCount64() + 1000;  // 空闲期间也会由完成端口超时唤醒。
     AsyncDispatch dispatch;                         // 本地回写和远端分派。
     std::unique_lock<std::timed_mutex> batch;       // 远端请求未排空时独占连接。
     std::mutex fetchMutex;                          // 保护与取请求线程交接的槽位。

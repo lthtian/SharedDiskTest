@@ -9,6 +9,8 @@
     <ClInclude Include="..\Common\net.hpp">
       <Filter>Common</Filter>
     </ClInclude>
+    <ClInclude Include="..\Common\client_report.hpp"><Filter>Common</Filter></ClInclude>
+    <ClInclude Include="..\Common\latency.hpp"><Filter>Common</Filter></ClInclude>
     <ClInclude Include="..\Common\log.hpp">
       <Filter>Common</Filter>
     </ClInclude>

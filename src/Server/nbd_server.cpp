@@ -42,8 +42,8 @@ ExportOption parseExport(uint32_t option, const Bytes& body) {
 class NbdSession : public std::enable_shared_from_this<NbdSession> {
 public:
     NbdSession(std::shared_ptr<NetworkConnection> connection, std::shared_ptr<Exports> exports,
-               DiskPort& disk)
-        : connection(std::move(connection)), exports(std::move(exports)), disk(disk),
+               DiskPort& disk, ServerStats& stats)
+        : connection(std::move(connection)), exports(std::move(exports)), disk(disk), stats(stats),
           port(ntohs(this->connection->peer().sin_port)), summary(name, &peer, port) {
         char address[INET_ADDRSTRLEN]{};
         if (!inet_ntop(AF_INET, &this->connection->peer().sin_addr, address, sizeof(address)))
@@ -129,11 +129,12 @@ private:
             return;
         }
         name = selected.name;
+        statsId = stats.attach(peer, port, name);
         view = result;
         writeback = exports->isSuper(peer) ? "retained" : "delete_on_close";
         Bytes info, reply;
         if (option == nbd::go) put(info, 0, 2);
-        put(info, view->size(), 8); put(info, nbd::serverFlags, 2);
+        put(info, view->size(), 8); put(info, nbd::serverFlags | nbd::acceptsStatsV1, 2);
         if (option == nbd::go) {
             appendOption(reply, option, 3, info);
             if (selected.blockSize) {
@@ -185,6 +186,22 @@ private:
         const auto offset = number(h + 16, 8);
         const auto length = static_cast<uint32_t>(number(h + 24, 4));
         if (length > nbd::maxIo) throw std::runtime_error("oversized request");
+        if (op == nbd::reportStats) {
+            if (length != ClientReport::wireSize) throw std::runtime_error("invalid client stats length");
+            auto request = std::make_shared<NbdRequest>(NbdRequest{{peer, name, number(h + 8, 8), port},
+                op, offset, length, (offset || number(h + 4, 2)) ? 22u : 0u, {}});
+            connection->recvExact(length, [self = shared_from_this(), request](Bytes body) {
+                ClientReport report;
+                uint32_t error = request->error;
+                if (!error && !ClientReport::decode(body, report)) error = 22;
+                if (!error) self->stats.report(self->statsId, report);
+                self->receiving = false;
+                ++self->outstanding;
+                self->queueReply(request, error);
+                self->receiveOrDrain();
+            });
+            return;
+        }
         const auto size = view->size();
         const bool validRange = offset <= size && length <= size - offset && !(offset % 512) && !(length % 512);
         const bool validOp = op == nbd::read || op == nbd::write ||
@@ -211,6 +228,7 @@ private:
         ++outstanding;
         if (!request->error && request->op == nbd::finishSession) inputEnded = true;
         requests.push(request);
+        if (request->isDiskIo()) stats.enqueue(statsId);
         dispatchReady();
         receiveOrDrain();
     }
@@ -219,6 +237,7 @@ private:
         while (!closed) {
             const auto request = requests.takeReady();
             if (!request) return;
+            if (request->isDiskIo()) stats.dispatch(statsId);
             if (request->error) {
                 requests.complete(request);
                 queueReply(request, request->error);
@@ -290,8 +309,11 @@ private:
         replies.pop_front();
         connection->sendAll(std::move(reply.frame), [self = shared_from_this(), request = reply.request, error = reply.error] {
             const auto operation = nbd::operationName(request->op);
+            if (request->isDiskIo())
+                self->stats.complete(self->statsId, request->op, request->length, error,
+                                     request->context.io, elapsedUs(request->received));
             if (error) LOG.error() >> operation >> " reply " >> request->context >> " nbd_error=" >> error;
-            else if (request->op != nbd::flush) {
+            else if (request->op != nbd::flush && request->op != nbd::reportStats) {
                 LOG.trace() >> operation >> " reply " >> request->context >> " result=OK";
                 self->summary.record(operation, request->length, request->context.io);
             }
@@ -307,6 +329,10 @@ private:
         requests.clear();
         replies.clear();
         summary.finish();
+        if (statsId) {
+            auto final = stats.detach(statsId);
+            if (logging::summaryEnabled) logConnectionStats(final, true);
+        }
         if (!name.empty())
             LOG >> "disconnected ip=" >> peer >> " peer_port=" >> port >> " export=" >> name
                 >> " reason=" >> reason >> " writeback=" >> writeback;
@@ -316,6 +342,8 @@ private:
     std::shared_ptr<NetworkConnection> connection;             // 传输层连接与串行网络回调。
     std::shared_ptr<Exports> exports;                         // 导出卷及不同 IP 的回写视图。
     DiskPort& disk;                                           // 整个服务端共用的磁盘端口。
+    ServerStats& stats;                                       // 服务端共享的查询接口。
+    uint64_t statsId = 0;                                     // 握手通过后分配的会话编号。
     std::string peer, name;                                   // 客户机地址和协商的导出名。
     unsigned port;                                            // 对端端口，用于关联日志。
     logging::IoSummary summary;                               // 本次挂盘的读写统计。
@@ -338,10 +366,11 @@ private:
 struct NbdServer::State {
     State(Socket listener, std::shared_ptr<Exports> exports) {
         network.start(std::move(listener), [this, exports](std::shared_ptr<NetworkConnection> connection) {
-            std::make_shared<NbdSession>(std::move(connection), exports, disk)->start();
+            std::make_shared<NbdSession>(std::move(connection), exports, disk, stats)->start();
         });
     }
     ~State() { network.stop(); }
+    ServerStats stats;   // 最后析构，覆盖所有断线回调。
     NetworkPort network; // 先停止连接。端口对象一直存活到磁盘回调全部收回。
     DiskPort disk;       // 析构时收完已提交的任务。
 };
@@ -349,3 +378,5 @@ struct NbdServer::State {
 NbdServer::NbdServer(Socket listener, std::shared_ptr<Exports> exports)
     : state(std::make_unique<State>(std::move(listener), std::move(exports))) {}
 NbdServer::~NbdServer() = default;
+ServerStatsSnapshot NbdServer::statistics() const { return state->stats.snapshot(); }
+std::optional<ConnectionStats> NbdServer::statistics(uint64_t id) const { return state->stats.snapshot(id); }

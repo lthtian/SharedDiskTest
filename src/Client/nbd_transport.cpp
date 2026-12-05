@@ -1,4 +1,5 @@
 #include "nbd_transport.hpp"
+#include "client_report.hpp"
 #include <cassert>
 
 namespace {
@@ -18,7 +19,8 @@ NbdTransport::~NbdTransport() {
 void NbdTransport::submit(uint16_t op, uint64_t offset, uint8_t* data, uint32_t length, CompleteCb done) {
     if (cancelled || !done || length > nbd::maxIo || (length && !data))
         throw std::invalid_argument("invalid async NBD submission");
-    if (op != nbd::read && op != nbd::write && !(op == nbd::flush && !length))
+    const bool report = op == nbd::reportStats && !offset && length == ClientReport::wireSize;
+    if (!report && op != nbd::read && op != nbd::write && !(op == nbd::flush && !length))
         throw std::invalid_argument("invalid async NBD operation");
 
     const uint64_t cookie = ++nextCookie;
@@ -58,11 +60,11 @@ void NbdTransport::postSend() {
                             reinterpret_cast<char*>(request.header.data() + sendOffset)};
     }
     const DWORD dataOffset = sendOffset > requestHeaderSize ? sendOffset - requestHeaderSize : 0;
-    if (request.op == nbd::write && dataOffset < request.length) {
+    if (nbd::sendsPayload(request.op) && dataOffset < request.length) {
         buffers[count++] = {request.length - dataOffset, reinterpret_cast<char*>(request.data + dataOffset)};
     }
     sendIo = {};
-    if (!request.started && request.op != nbd::flush)
+    if (!request.started && request.op != nbd::flush && request.op != nbd::reportStats)
         LOG.trace() >> nbd::operationName(request.op) >> " send req=" >> request.cookie
                     >> " offset=" >> request.offset >> " bytes=" >> request.length;
     if (WSASend(socket, buffers, count, nullptr, 0, &sendIo, nullptr) == SOCKET_ERROR) {
@@ -102,7 +104,7 @@ void NbdTransport::complete(OVERLAPPED* operation, DWORD bytes, DWORD error) {
 
 void NbdTransport::sentBytes(DWORD bytes) {
     auto& request = *sends.front();
-    const DWORD size = requestHeaderSize + (request.op == nbd::write ? request.length : 0);
+    const DWORD size = requestHeaderSize + (nbd::sendsPayload(request.op) ? request.length : 0);
     if (bytes > size - sendOffset) throw std::runtime_error("invalid NBD send completion length");
     sendOffset += bytes;
     if (sendOffset == size) {
@@ -149,7 +151,7 @@ void NbdTransport::finishReply(Request& request) {
     request.replied = true;
     if (request.error)
         LOG.error() >> nbd::operationName(request.op) >> " reply req=" >> request.cookie >> " nbd_error=" >> request.error;
-    else if (request.op != nbd::flush)
+    else if (request.op != nbd::flush && request.op != nbd::reportStats)
         LOG.trace() >> nbd::operationName(request.op) >> " reply req=" >> request.cookie >> " result=OK";
     finishRequest(request);
 }

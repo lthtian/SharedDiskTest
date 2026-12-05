@@ -13,6 +13,7 @@
     <ClCompile Include="restore_ranges_test.cpp" />
     <ClCompile Include="restore_io_test.cpp" />
     <ClCompile Include="..\src\Server\exports.cpp" />
+    <ClCompile Include="..\src\Server\server_stats.cpp" />
     <ClCompile Include="..\src\Server\restore_catalog.cpp" />
     <ClInclude Include="..\src\Common\log.hpp">
       <Filter>Common</Filter>

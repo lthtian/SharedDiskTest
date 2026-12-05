@@ -131,6 +131,8 @@ constexpr uint32_t maxIo = 2 * 1024 * 1024;
 constexpr uint16_t read = 0, write = 1, disconnect = 2, flush = 3;
 // Demo 的自定义结束命令，沿用已挂盘的 TCP 连接并等待服务端确认。
 constexpr uint16_t finishSession = 0xf101;
+constexpr uint16_t reportStats = 0xf102, acceptsStatsV1 = 0x8000; // Demo 私有上报协议。
+inline bool sendsPayload(uint16_t op) { return op == write || op == reportStats; }
 constexpr uint16_t hasFlags = 1, readOnly = 2, sendFlush = 4;
 constexpr uint16_t serverFlags = hasFlags | sendFlush;
 constexpr uint32_t exportName = 1, abortOption = 2, go = 7;
@@ -142,6 +144,7 @@ inline const char* operationName(uint64_t op) {
     case disconnect: return "DISCONNECT";
     case flush: return "FLUSH";
     case finishSession: return "FINISH_SESSION";
+    case reportStats: return "CLIENT_STATS";
     default: return "UNKNOWN";
     }
 }
@@ -178,6 +181,7 @@ public:
     const std::string& name() const { return exportName; }
     bool isReadOnly() const { return (flags & nbd::readOnly) != 0; }
     bool supportsFlush() const { return (flags & nbd::sendFlush) != 0; }
+    bool supportsStats() const { return (flags & nbd::acceptsStatsV1) != 0; }
     SOCKET nativeSocket() const { return socket.fd; }
 
     // sequence 由客户端递增，服务端原样回传，用它核对回复对应的请求。
@@ -189,7 +193,7 @@ public:
         if (op != nbd::flush)
             LOG.trace() >> nbd::operationName(op) >> " send req=" >> sequence >> " offset=" >> offset >> " bytes=" >> length;
         sendBytes(socket, h);
-        if (op == nbd::write) socket.write(data, length);
+        if (nbd::sendsPayload(op)) socket.write(data, length);
         if (op == nbd::disconnect) return 0;
         uint8_t reply[16];
         socket.read(reply, sizeof(reply));

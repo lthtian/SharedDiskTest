@@ -8,6 +8,10 @@
   <ItemGroup>
     <ClInclude Include="lru_cache.h" />
     <ClCompile Include="exports.cpp" />
+    <ClCompile Include="server_stats.cpp" />
+    <ClInclude Include="server_stats.hpp" />
+    <ClInclude Include="..\Common\client_report.hpp"><Filter>Common</Filter></ClInclude>
+    <ClInclude Include="..\Common\latency.hpp"><Filter>Common</Filter></ClInclude>
     <ClCompile Include="restore_catalog.cpp" />
     <ClInclude Include="restore_catalog.hpp" />
     <ClInclude Include="restore_ranges.hpp" />

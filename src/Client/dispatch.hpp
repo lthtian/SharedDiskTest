@@ -1,5 +1,6 @@
 #pragma once
 #include "local_writeback.hpp"
+#include "client_report.hpp"
 #include "wnbd_ioctl.h"
 #include <chrono>
 #include <mutex>
@@ -23,6 +24,24 @@ inline uint32_t transferWnbdSectors(RemoteDisk& disk, LocalWriteback* local, con
 }
 
 inline constexpr logging::Module localWritebackLog{"Client.LocalWriteback"};
+
+inline void recordClientReport(ClientReport& report, const WNBD_IO_REQUEST& req, uint32_t localBytes,
+                               uint32_t error, IoClock::time_point start) {
+    const bool reading = req.RequestType == WnbdReqTypeRead;
+    const bool writing = req.RequestType == WnbdReqTypeWrite;
+    if (!reading && !writing && req.RequestType != WnbdReqTypeFlush) return;
+    if (error) {
+        ++report.errors;
+        return;
+    }
+    auto& op = reading ? report.read : writing ? report.write : report.flush;
+    op.latency.record(elapsedUs(start));
+    if (reading || writing) {
+        const auto sectors = reading ? req.Cmd.Read.BlockCount : req.Cmd.Write.BlockCount;
+        op.bytes += sectors * LocalWriteback::sectorSize;
+        op.localBytes += localBytes;
+    }
+}
 
 inline void recordClientIo(logging::IoSummary& summary, const WNBD_IO_REQUEST& req, uint32_t localBytes) {
     const bool reading = req.RequestType == WnbdReqTypeRead;
@@ -58,16 +77,16 @@ inline void logLocalWritebackIo(const LocalWriteback& local, const WNBD_IO_REQUE
 // 处理 FETCH_REQ 交付的磁盘请求，成功的读操作须一并向驱动返回数据。
 inline uint32_t dispatchWnbdRequest(RemoteDisk& disk, const WNBD_IO_REQUEST& req, uint8_t* buffer,
                                     size_t capacity, WNBD_IO_RESPONSE& reply, LocalWriteback* local = nullptr,
-                                    logging::IoSummary* summary = nullptr) {
+                                    logging::IoSummary* summary = nullptr, ClientReport* report = nullptr) {
+    const auto start = IoClock::now();
     reply = {};
     reply.RequestHandle = req.RequestHandle;
     reply.RequestType = req.RequestType;
-    uint32_t error = 22, readBytes = 0;
+    uint32_t error = 22, readBytes = 0, localBytes = 0;
     if (req.RequestType == WnbdReqTypeRead || req.RequestType == WnbdReqTypeWrite) {
         const bool reading = req.RequestType == WnbdReqTypeRead;
         const uint64_t lba = reading ? req.Cmd.Read.BlockAddress : req.Cmd.Write.BlockAddress;
         const uint32_t sectors = reading ? req.Cmd.Read.BlockCount : req.Cmd.Write.BlockCount;
-        uint32_t localBytes = 0;
         // WNBD 给出起始扇区和扇区数，NBD 使用字节偏移和字节长度。
         constexpr auto sectorSize = LocalWriteback::sectorSize;
         const auto diskSectors = disk.size() / sectorSize;
@@ -91,6 +110,7 @@ inline uint32_t dispatchWnbdRequest(RemoteDisk& disk, const WNBD_IO_REQUEST& req
         reply.Status.SenseKey = error == 22 ? 0x05 : 0x04; // ILLEGAL REQUEST / HARDWARE ERROR
         reply.Status.ASC = error == 22 ? 0x24 : 0x44;
     }
+    if (report) recordClientReport(*report, req, localBytes, error, start);
     return readBytes;
 }
 
@@ -108,6 +128,7 @@ public:
     const RemoteDisk& remoteDisk() const { return disk; }
     LocalWriteback& localWriteback() { return local; }
     logging::IoSummary& ioSummary() { return summary; }
+    ClientReport& pendingReport() { return pending; } // 仅在持有 wire 时读写。
 
     // 完成线程在第一笔请求开始时占用连接，最后一笔网络回复处理完再交给预关机线程。
     std::unique_lock<std::timed_mutex> beginAsyncBatch() {
@@ -134,7 +155,8 @@ public:
             std::lock_guard<std::timed_mutex> guard(wire);
             if (!shuttingDown()) {
                 inSync = false;
-                auto bytes = dispatchWnbdRequest(disk, req, data, size, reply, local.enabled() ? &local : nullptr, &summary);
+                auto bytes = dispatchWnbdRequest(disk, req, data, size, reply, local.enabled() ? &local : nullptr,
+                                                 &summary, disk.supportsStats() ? &pending : nullptr);
                 inSync = true;
                 return bytes;
             }
@@ -168,6 +190,11 @@ public:
                 throw std::runtime_error("could not set FINISH socket timeout");
             }
         }
+        if (disk.supportsStats() && !pending.empty()) {
+            auto frame = pending.encode();
+            disk.request(nbd::reportStats, 0, frame.data(), static_cast<uint32_t>(frame.size()));
+            pending = {};
+        }
         if (disk.request(nbd::finishSession, 0, nullptr, 0) != 0) {
             throw std::runtime_error("server refused writeback cleanup");
         }
@@ -180,4 +207,5 @@ private:
     RemoteDisk& disk;       // 当前映射对应的服务端连接。
     LocalWriteback local;   // 随当前映射释放的本地回写。
     logging::IoSummary summary; // 按当前挂盘累计成功的驱动读写请求。
+    ClientReport pending;   // 尚未在本连接上发送的驱动 I/O 统计。
 };

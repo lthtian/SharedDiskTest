@@ -101,6 +101,17 @@ struct IoDetails {
     uint64_t overwrittenBytes = 0;
     uint64_t indexMerges = 0;
     uint64_t localBytes = 0; // 客户机本地回写满足的字节数。
+
+    void add(const IoDetails& other) {
+        baseBytes += other.baseBytes;
+        writebackBytes += other.writebackBytes;
+        restoreBytes += other.restoreBytes;
+        headerBytes += other.headerBytes;
+        cacheHitBytes += other.cacheHitBytes;
+        overwrittenBytes += other.overwrittenBytes;
+        indexMerges += other.indexMerges;
+        localBytes += other.localBytes;
+    }
 };
 
 class IoSummary {
@@ -129,14 +140,7 @@ public:
             auto& stats = pending[i];
             ++stats.requests;
             stats.bytes += bytes;
-            stats.details.baseBytes += details.baseBytes;
-            stats.details.writebackBytes += details.writebackBytes;
-            stats.details.restoreBytes += details.restoreBytes;
-            stats.details.headerBytes += details.headerBytes;
-            stats.details.cacheHitBytes += details.cacheHitBytes;
-            stats.details.overwrittenBytes += details.overwrittenBytes;
-            stats.details.indexMerges += details.indexMerges;
-            stats.details.localBytes += details.localBytes;
+            stats.details.add(details);
             if (!armed) {
                 ULARGE_INTEGER due{};
                 due.QuadPart = static_cast<ULONGLONG>(-10'000'000LL); // Relative time, in 100 ns units.

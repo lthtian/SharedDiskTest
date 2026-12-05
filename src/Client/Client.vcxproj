@@ -48,6 +48,8 @@
     <ClInclude Include="dispatch.hpp" />
     <ClInclude Include="local_writeback.hpp" />
     <ClInclude Include="..\Common\net.hpp" />
+    <ClInclude Include="..\Common\client_report.hpp" />
+    <ClInclude Include="..\Common\latency.hpp" />
     <ClInclude Include="..\Common\log.hpp" />
     <ClInclude Include="..\..\third_party\wnbd\wnbd_ioctl.h" />
   </ItemGroup>

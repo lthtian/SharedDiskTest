@@ -159,7 +159,16 @@ int wmain(int argc, wchar_t** argv) {
         NbdServer server(std::move(listener), exports);
         if (!SetConsoleCtrlHandler(stopServer, TRUE)) throwLastWin32Error("set shutdown handler");
         LOG >> "ready: listen=" >> ip >> ':' >> port >> " export=" >> exports->name() >> " bytes=" >> exports->size();
-        WaitForSingleObject(stopEvent.value, INFINITE);
+        uint64_t loggedActivity = 0;
+        const DWORD interval = logging::summaryEnabled ? 1000 : INFINITE;
+        while (WaitForSingleObject(stopEvent.value, interval) == WAIT_TIMEOUT) {
+            const auto snapshot = server.statistics();
+            if (snapshot.total.inFlight || snapshot.lastActivityAtMs != loggedActivity ||
+                (snapshot.mounts && snapshot.sampledAtMs - snapshot.lastActivityAtMs < 2000))
+                logServerStats(snapshot);
+            loggedActivity = snapshot.lastActivityAtMs;
+        }
+        if (logging::summaryEnabled) logServerStats(server.statistics());
         SetConsoleCtrlHandler(stopServer, FALSE);
         return 0;
     } catch (const std::exception& e) {

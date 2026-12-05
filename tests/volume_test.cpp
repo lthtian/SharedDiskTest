@@ -278,6 +278,7 @@ protected:
 
     const Bytes& baseContents() const { return baseBytes; }
     ReadGate& gate() { return readGate; }
+    ServerStatsSnapshot statistics() const { return server->statistics(); }
 
 private:
     virtual std::function<std::unique_ptr<VolumeSource>()> prepareSource(const std::filesystem::path&) {
@@ -297,6 +298,123 @@ class SmallCacheVolumeTest : public VolumeTest {
 protected:
     SmallCacheVolumeTest() : VolumeTest(2 * sector) {}
 };
+
+TEST_F(VolumeTest, ClientReportsShareDiskConnectionWithoutCountingAsDiskTraffic) {
+    auto first = connectFrom();
+    auto second = connectFrom(secondIp);
+    ASSERT_TRUE(first.supportsStats());
+    ClientReport batch;
+    batch.read.bytes = batch.read.localBytes = 4096;
+    batch.read.latency.record(37);
+    auto body = batch.encode();
+    ASSERT_EQ(first.request(nbd::reportStats, 0, body.data(), ClientReport::wireSize), 0u);
+    EXPECT_EQ(readDisk(second, prefix, sector).size(), sector);
+    ASSERT_EQ(second.request(nbd::read, prefix + 1, nullptr, 0), 22u);
+    // 该确认帧同时保证此前的回包完成通知已被网络线程处理。
+    ASSERT_EQ(second.request(nbd::reportStats, 0, body.data(), ClientReport::wireSize), 0u);
+    auto snapshot = statistics();
+    ASSERT_EQ(snapshot.connections.size(), 2u);
+    EXPECT_EQ(snapshot.mounts, 2u);
+    EXPECT_EQ(snapshot.clients.localReadBytes, 8192u);
+    EXPECT_EQ(snapshot.clients.read.latency.samples, 2u);
+    EXPECT_EQ(snapshot.clients.read.latency.maxUs, 37u);
+    EXPECT_EQ(snapshot.total.read.bytes, sector);
+    EXPECT_EQ(snapshot.total.errors, 1u);
+    const auto& conn = snapshot.connections.front();
+    const auto firstId = conn.id;
+    EXPECT_EQ(conn.ip, firstIp);
+    EXPECT_EQ(conn.traffic.read.bytes, 0u);
+    EXPECT_EQ(conn.traffic.peakInFlight, 0u);
+    EXPECT_EQ(conn.client.read.bytes, 4096u);
+
+    // 损坏的报告要返回错误，仍能在同一连接读盘。
+    body[0] = 0xff;
+    ASSERT_EQ(first.request(nbd::reportStats, 0, body.data(), ClientReport::wireSize), 22u);
+    EXPECT_EQ(readDisk(first, prefix, sector).size(), sector);
+    ASSERT_EQ(first.request(nbd::finishSession, 0, nullptr, 0), 0u);
+    auto next = reconnectFrom();
+    snapshot = statistics();
+    EXPECT_EQ(snapshot.total.read.bytes, 2u * sector);
+    EXPECT_EQ(snapshot.total.errors, 1u);
+    EXPECT_EQ(snapshot.clients.reports, 2u);
+    EXPECT_EQ(snapshot.mounts, 3u);
+    ASSERT_EQ(snapshot.connections.size(), 2u);
+    EXPECT_GT(snapshot.connections.back().id, firstId);
+    EXPECT_EQ(snapshot.connections.back().client.reports, 0u);
+}
+
+TEST(ServerStatistics, MeasuresConcurrentPeaksAndRemovesAbandonedIo) {
+    ServerStats stats;
+    const auto first = stats.attach(firstIp, 1, "F");
+    const auto second = stats.attach(secondIp, 2, "F");
+    stats.enqueue(first);
+    stats.dispatch(first);
+    stats.enqueue(second);
+    auto current = stats.snapshot();
+    EXPECT_EQ(current.total.inFlight, 2u);
+    EXPECT_EQ(current.total.queued, 1u);
+    EXPECT_EQ(current.total.peakInFlight, 2u);
+    EXPECT_EQ(stats.detach(second).traffic.abandoned, 1u);
+    stats.complete(first, nbd::flush, 0, 0, {}, 1200);
+    current = stats.snapshot();
+    EXPECT_EQ(current.total.queued, 0u);
+    EXPECT_EQ(current.total.inFlight, 0u);
+    EXPECT_EQ(current.total.abandoned, 1u);
+    EXPECT_EQ(current.total.flush.latency.maxUs, 1200u);
+}
+
+TEST(ServerStatistics, LastCompletedSecondAndTenSecondWindowAgeOut) {
+    OperationMeter read;
+    for (unsigned i = 0; i < 95; ++i) read.record(21, sector, 100);
+    for (unsigned i = 0; i < 5; ++i) read.record(22, 2 * sector, 5000);
+    const auto live = read.snapshot(23);
+    EXPECT_EQ(live.bytesPerSecond, 10u * sector);
+    EXPECT_EQ(live.iops, 5u);
+    EXPECT_EQ(live.recentLatency.samples, 100u);
+    EXPECT_EQ(live.recentLatency.p95Us, 100u);
+    EXPECT_EQ(read.snapshot(32).recentLatency.samples, 5u);
+    read.record(33, sector, 1);
+    const auto idle = read.snapshot(44);
+    EXPECT_EQ(idle.iops, 0u);
+    EXPECT_EQ(idle.recentLatency.samples, 0u);
+    EXPECT_EQ(idle.latency.samples, 101u);
+}
+
+TEST(ServerStatistics, MergesClientHistogramsAndRetainsTotalsAfterReconnect) {
+    ServerStats stats;
+    const auto first = stats.attach(firstIp, 1, "F");
+    const auto second = stats.attach(secondIp, 2, "F");
+    ClientReport fast, slow, decoded;
+    for (unsigned i = 0; i < 99; ++i) fast.read.latency.record(10);
+    fast.read.bytes = fast.read.localBytes = 99 * sector;
+    slow.read.latency.record(6000);
+    slow.read.bytes = sector;
+    slow.errors = 2;
+    ASSERT_TRUE(ClientReport::decode(fast.encode(), decoded));
+    stats.report(first, decoded);
+    ASSERT_TRUE(ClientReport::decode(slow.encode(), decoded));
+    stats.report(second, decoded);
+    auto malformed = fast.encode();
+    malformed[16] = 1; // 本地字节超过总字节。
+    EXPECT_FALSE(ClientReport::decode(malformed, decoded));
+    EXPECT_FALSE(ClientReport::decode({}, decoded));
+    const auto final = stats.detach(first);
+    EXPECT_EQ(final.client.localReadBytes, 99u * sector);
+    EXPECT_FALSE(stats.snapshot(first));
+    auto online = stats.snapshot(second);
+    ASSERT_TRUE(online);
+    EXPECT_EQ(online->client.errors, 2u);
+    EXPECT_GT(stats.attach(firstIp, 3, "F"), first);
+    const auto snapshot = stats.snapshot();
+    EXPECT_EQ(snapshot.clients.reports, 2u);
+    EXPECT_EQ(snapshot.clients.read.bytes, 100u * sector);
+    EXPECT_EQ(snapshot.clients.read.latency.p95Us, 10u);
+    EXPECT_EQ(snapshot.clients.read.latency.maxUs, 6000u);
+    EXPECT_EQ(snapshot.clients.errors, 2u);
+    EXPECT_EQ(snapshot.total.read.latency.samples, 0u);
+    EXPECT_EQ(snapshot.connections.back().client.reports, 0u);
+    logServerStats(snapshot);
+}
 
 class FileVolumeTest : public VolumeTest {
 private:
