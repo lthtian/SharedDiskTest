@@ -35,7 +35,7 @@ private:
 using CacheNodeList = std::list<CacheNode>;
 using CacheIndex = std::map<CacheKey, CacheNodeList::iterator>;
 
-// 一个导出卷共用一条 LRU。来源 0 表示共享卷，每个私有回写视图使用独立来源。
+// 一个导出卷共用一条 LRU。来源 0 表示基础卷，每个已保存还原点使用独立来源。
 class LRUCache {
 public:
     static constexpr CacheSourceId baseSource = 0;
@@ -46,7 +46,7 @@ public:
 
     CacheReadSpan read(CacheSourceId source, uint64_t offset, uint8_t* output, size_t length);
 
-    // 调用方只提交已经成功读到或写入磁盘的数据。缓存分配失败时仍以磁盘为准。
+    // 调用方提交从共享来源成功读取的区间。缓存分配失败时仍以磁盘为准。
     void store(CacheSourceId source, uint64_t offset, const uint8_t* input, size_t length) noexcept;
 
     void clear(CacheSourceId source);

@@ -214,22 +214,30 @@ function ThroughputChart({ history }: { history: History }) {
 
 function DiskCache({ cache, capacityMiB }: { cache: ServerInfo["cache"]; capacityMiB: number }) {
   const capacity = capacityMiB * 1024 ** 2;
+  const sharedOnly = cache?.privateReadBytes !== undefined;
   return (
     <section className="disk-cache" aria-labelledby="disk-cache-title">
       <div>
-        <h2 id="disk-cache-title">磁盘缓存</h2>
+        <h2 id="disk-cache-title">{sharedOnly ? "共享磁盘缓存" : "磁盘缓存"}</h2>
+        {cache && capacity === 0 && <p>缓存已关闭</p>}
         {cache && capacity > 0 && <>
           <p>已用 <b>{formatBytes(cache.usedBytes)}</b>　共 {formatBytes(capacity)}</p>
           <progress aria-label="磁盘缓存占用" value={cache.usedBytes} max={capacity} />
         </>}
       </div>
-      {!cache ? <p>当前服务端版本未提供缓存统计</p> : capacity === 0 ? <p>缓存已关闭</p> : (
+      {!cache ? <p>当前服务端版本未提供缓存统计</p> : (
         <dl className="cache-metrics">
-          <div title="按本次运行中成功读取的基础卷、还原点和回写数据的字节数计算">
-            <dt>累计读命中率</dt><dd>{cache.readBytes ? decimals.format(100 * cache.hitBytes / cache.readBytes) + "%" : "暂无读取"}</dd>
-          </div>
-          <div><dt>累计命中读取</dt><dd>{formatBytes(cache.hitBytes)}</dd></div>
-          <div><dt>累计未命中读取</dt><dd>{formatBytes(cache.readBytes - cache.hitBytes)}</dd></div>
+          {capacity > 0 && <>
+            <div title={sharedOnly ? "按基础卷和已保存还原点的累计读取字节计算" : "旧版服务端按基础卷、还原点和私有回写的累计读取字节计算"}>
+              <dt>{sharedOnly ? "共享读命中率" : "累计读命中率"}</dt>
+              <dd>{cache.readBytes ? decimals.format(100 * cache.hitBytes / cache.readBytes) + "%" : "暂无读取"}</dd>
+            </div>
+            <div><dt>累计命中读取</dt><dd>{formatBytes(cache.hitBytes)}</dd></div>
+            <div><dt>累计未命中读取</dt><dd>{formatBytes(cache.readBytes - cache.hitBytes)}</dd></div>
+          </>}
+          {cache.privateReadBytes !== undefined && <div title="由服务端私有回写文件提供的累计读取量">
+            <dt>私有回写读取</dt><dd>{formatBytes(cache.privateReadBytes)}</dd>
+          </div>}
         </dl>
       )}
     </section>

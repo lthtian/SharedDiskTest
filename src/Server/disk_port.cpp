@@ -297,16 +297,14 @@ private:
         });
     }
 
-    // 依次取私有回写、还原点、基础卷的区间边界；读取不会跨过所选来源。
-    void locateRead(uint64_t offset, uint64_t& end) {
+    // 限制到同一来源的连续区间。返回 false 表示应直接读取本视图的私有 RPD。
+    bool locateSharedRead(uint64_t offset, uint64_t& end) {
         sourceOffset = offset;
         const auto range = view->nextRange(offset);
         if (range != view->ranges.end()) {
             if (range->begin <= offset) {
                 end = std::min(end, range->end);
-                readSource = view->writebackSource;
-                readFile = view->data.value;
-                return;
+                return false;
             }
             end = std::min(end, range->begin);
         }
@@ -314,12 +312,13 @@ private:
         if (pointId) {
             readSource = RestoreView::cacheNamespace | pointId;
             readFile = view->restore->files.at(pointId).value;
-            return;
+            return true;
         }
         readSource = LRUCache::baseSource;
         readFile = view->base.backing().overlappedHandle();
         if (offset < BaseVolume::partitionOffset) end = std::min(end, BaseVolume::partitionOffset);
         else sourceOffset -= BaseVolume::partitionOffset;
+        return true;
     }
 
     void readNext() {
@@ -327,9 +326,16 @@ private:
         while (position < end) {
             const uint64_t offset = position;
             uint64_t stop = end;
-            locateRead(offset, stop);
+            const bool shared = locateSharedRead(offset, stop);
             const auto length = static_cast<DWORD>(stop - offset);
             auto* output = data.data() + (offset - start);
+            if (!shared) {
+                position = stop;
+                request.io.writebackBytes += length;
+                LOG.trace() >> "READ " >> request >> " source=RPD offset=" >> offset >> " bytes=" >> length >> " cache=bypass";
+                file(false, view->data.value, offset, output, length, &VolumeIo::readNext);
+                return;
+            }
             if (readSource == LRUCache::baseSource && offset < BaseVolume::partitionOffset) {
                 view->base.readHeader(offset, output, length);
                 request.io.headerBytes += length;
@@ -343,9 +349,6 @@ private:
             const char* sourceName = "base";
             if (readSource == LRUCache::baseSource) {
                 request.io.baseBytes += readLength;
-            } else if (readSource == view->writebackSource) {
-                request.io.writebackBytes += readLength;
-                sourceName = "RPD";
             } else {
                 request.io.restoreBytes += readLength;
                 sourceName = "restore";
@@ -426,7 +429,7 @@ private:
         LOG.trace() >> "WRITE " >> request >> " target=RPD range=" >> ByteRange{start, start + data.size()} >> " result=OK";
         if (merged.empty()) {
             LOG.trace() >> "RPI " >> request >> " action=unchanged entries=" >> view->ranges.size();
-            commitWrite();
+            succeed();
             return;
         }
         phase = WritePhase::writingIndex;
@@ -469,12 +472,6 @@ private:
         }
         view->ranges.swap(merged);
         LOG.trace() >> "RPI " >> request >> " action=updated entries=" >> view->ranges.size();
-        commitWrite();
-    }
-
-    void commitWrite() {
-        // RPD 和必要的 RPI 更新均已成功，读者才能看到新版数据。
-        view->cache->store(view->writebackSource, start, data.data(), data.size());
         succeed();
     }
 
@@ -488,7 +485,7 @@ private:
     std::function<void(uint32_t)> done;     // 通知网络层整笔 NBD 请求的结果。
     std::unique_ptr<void, FreePages> aligned; // 真实卷非缓冲读的对齐空间。
     CacheSourceId readSource = LRUCache::baseSource; // 当前区间的缓存来源。
-    HANDLE readFile = INVALID_HANDLE_VALUE; // 当前区间对应的源卷、私有 RPD 或还原点 RPD。
+    HANDLE readFile = INVALID_HANDLE_VALUE; // 当前共享区间对应的源卷或已保存还原点。
     uint64_t sourceOffset = 0;              // 当前读取区间在对应来源中的起点。
     DWORD readLength = 0;                   // 当前命中或待补读的字节数。
     WritePhase phase = WritePhase::preparing; // 确定写入失败后需要恢复的文件。

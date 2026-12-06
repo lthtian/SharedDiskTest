@@ -97,7 +97,7 @@ struct IoDetails {
     uint64_t writebackBytes = 0;
     uint64_t restoreBytes = 0;  // 读取还原点增量的字节，包含其缓存命中。
     uint64_t headerBytes = 0;
-    uint64_t cacheHitBytes = 0; // 基础卷与私有回写中，由服务端内存满足的读取字节。
+    uint64_t cacheHitBytes = 0; // 基础卷和已保存还原点中，由服务端 LRU 满足的读取字节。
     uint64_t overwrittenBytes = 0;
     uint64_t indexMerges = 0;
     uint64_t localBytes = 0; // 客户机本地回写满足的字节数。

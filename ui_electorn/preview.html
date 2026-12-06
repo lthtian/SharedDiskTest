@@ -140,7 +140,7 @@ html:not([data-window-preview]) .toolbar { -webkit-app-region: drag; user-select
 .disk-cache progress { display: block; width: 155px; max-width: 100%; height: 3px; margin-top: 5px; appearance: none; }
 .disk-cache progress::-webkit-progress-bar { background: #dde6dd; }
 .disk-cache progress::-webkit-progress-value { background: #559478; }
-.cache-metrics { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
+.cache-metrics { display: grid; grid-auto-columns: minmax(0, 1fr); grid-auto-flow: column; gap: 12px; }
 .cache-metrics dd { font-size: 15px; font-weight: 600; font-variant-numeric: tabular-nums; }
 .overview-lower { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: 24px; margin-top: 18px; }
 .section-head, .panel-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
@@ -261,6 +261,7 @@ html[data-window-preview] .console-shell:has(.action-dialog[open])::after { cont
   .throughput-values dd { font-size: 23px; }
   .overview-lower { grid-template-columns: 1fr; }
   .disk-cache { grid-template-columns: 1fr; gap: 8px; }
+  .cache-metrics { grid-template-columns: repeat(2, 1fr); grid-auto-flow: row; }
   .client-layout { grid-template-columns: 126px minmax(0, 1fr); gap: 8px; }
   .statusbar { gap: 8px; padding-inline: 8px; }
   .client-select { padding-inline: 8px; }
@@ -7597,7 +7598,12 @@ function previewApi() {
     async snapshot() {
       if (!running) return { ok: false, message: "本机服务端尚未启动" };
       const capacityBytes = settings.cacheMiB * 1024 ** 2;
-      const cache = { usedBytes: Math.min(capacityBytes, 182 * 1024 ** 2), hitBytes: capacityBytes ? gib(12.8) : 0, readBytes: gib(16) };
+      const cache = {
+        usedBytes: Math.min(capacityBytes, 182 * 1024 ** 2),
+        hitBytes: capacityBytes ? gib(12.8) : 0,
+        readBytes: gib(16),
+        privateReadBytes: gib(2.64)
+      };
       const value = { server: { ...server, ip: settings.ip, port: settings.port, exportName: settings.source[0], cache }, clients: demoClients, catalog, instance: "preview", second: 600, activeSuperIp, settings };
       return { ok: true, value };
     },
@@ -7988,9 +7994,11 @@ function ThroughputChart({ history }) {
 }
 function DiskCache({ cache, capacityMiB }) {
   const capacity = capacityMiB * 1024 ** 2;
+  const sharedOnly = cache?.privateReadBytes !== void 0;
   return /* @__PURE__ */ jsxRuntimeExports.jsxs("section", { className: "disk-cache", "aria-labelledby": "disk-cache-title", children: [
     /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { children: [
-      /* @__PURE__ */ jsxRuntimeExports.jsx("h2", { id: "disk-cache-title", children: "磁盘缓存" }),
+      /* @__PURE__ */ jsxRuntimeExports.jsx("h2", { id: "disk-cache-title", children: sharedOnly ? "共享磁盘缓存" : "磁盘缓存" }),
+      cache && capacity === 0 && /* @__PURE__ */ jsxRuntimeExports.jsx("p", { children: "缓存已关闭" }),
       cache && capacity > 0 && /* @__PURE__ */ jsxRuntimeExports.jsxs(jsxRuntimeExports.Fragment, { children: [
         /* @__PURE__ */ jsxRuntimeExports.jsxs("p", { children: [
           "已用 ",
@@ -8001,18 +8009,24 @@ function DiskCache({ cache, capacityMiB }) {
         /* @__PURE__ */ jsxRuntimeExports.jsx("progress", { "aria-label": "磁盘缓存占用", value: cache.usedBytes, max: capacity })
       ] })
     ] }),
-    !cache ? /* @__PURE__ */ jsxRuntimeExports.jsx("p", { children: "当前服务端版本未提供缓存统计" }) : capacity === 0 ? /* @__PURE__ */ jsxRuntimeExports.jsx("p", { children: "缓存已关闭" }) : /* @__PURE__ */ jsxRuntimeExports.jsxs("dl", { className: "cache-metrics", children: [
-      /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { title: "按本次运行中成功读取的基础卷、还原点和回写数据的字节数计算", children: [
-        /* @__PURE__ */ jsxRuntimeExports.jsx("dt", { children: "累计读命中率" }),
-        /* @__PURE__ */ jsxRuntimeExports.jsx("dd", { children: cache.readBytes ? decimals.format(100 * cache.hitBytes / cache.readBytes) + "%" : "暂无读取" })
+    !cache ? /* @__PURE__ */ jsxRuntimeExports.jsx("p", { children: "当前服务端版本未提供缓存统计" }) : /* @__PURE__ */ jsxRuntimeExports.jsxs("dl", { className: "cache-metrics", children: [
+      capacity > 0 && /* @__PURE__ */ jsxRuntimeExports.jsxs(jsxRuntimeExports.Fragment, { children: [
+        /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { title: sharedOnly ? "按基础卷和已保存还原点的累计读取字节计算" : "旧版服务端按基础卷、还原点和私有回写的累计读取字节计算", children: [
+          /* @__PURE__ */ jsxRuntimeExports.jsx("dt", { children: sharedOnly ? "共享读命中率" : "累计读命中率" }),
+          /* @__PURE__ */ jsxRuntimeExports.jsx("dd", { children: cache.readBytes ? decimals.format(100 * cache.hitBytes / cache.readBytes) + "%" : "暂无读取" })
+        ] }),
+        /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { children: [
+          /* @__PURE__ */ jsxRuntimeExports.jsx("dt", { children: "累计命中读取" }),
+          /* @__PURE__ */ jsxRuntimeExports.jsx("dd", { children: formatBytes(cache.hitBytes) })
+        ] }),
+        /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { children: [
+          /* @__PURE__ */ jsxRuntimeExports.jsx("dt", { children: "累计未命中读取" }),
+          /* @__PURE__ */ jsxRuntimeExports.jsx("dd", { children: formatBytes(cache.readBytes - cache.hitBytes) })
+        ] })
       ] }),
-      /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { children: [
-        /* @__PURE__ */ jsxRuntimeExports.jsx("dt", { children: "累计命中读取" }),
-        /* @__PURE__ */ jsxRuntimeExports.jsx("dd", { children: formatBytes(cache.hitBytes) })
-      ] }),
-      /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { children: [
-        /* @__PURE__ */ jsxRuntimeExports.jsx("dt", { children: "累计未命中读取" }),
-        /* @__PURE__ */ jsxRuntimeExports.jsx("dd", { children: formatBytes(cache.readBytes - cache.hitBytes) })
+      cache.privateReadBytes !== void 0 && /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { title: "由服务端私有回写文件提供的累计读取量", children: [
+        /* @__PURE__ */ jsxRuntimeExports.jsx("dt", { children: "私有回写读取" }),
+        /* @__PURE__ */ jsxRuntimeExports.jsx("dd", { children: formatBytes(cache.privateReadBytes) })
       ] })
     ] })
   ] });

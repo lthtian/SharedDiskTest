@@ -82,7 +82,8 @@ export function previewApi(): ConsoleApi {
     async snapshot() {
       if (!running) return { ok: false, message: '本机服务端尚未启动' }
       const capacityBytes = settings.cacheMiB * 1024 ** 2
-      const cache = { usedBytes: Math.min(capacityBytes, 182 * 1024 ** 2), hitBytes: capacityBytes ? gib(12.8) : 0, readBytes: gib(16) }
+      const cache = { usedBytes: Math.min(capacityBytes, 182 * 1024 ** 2), hitBytes: capacityBytes ? gib(12.8) : 0,
+        readBytes: gib(16), privateReadBytes: gib(2.64) }
       const value: Snapshot = { server: { ...server, ip: settings.ip, port: settings.port, exportName: settings.source[0], cache }, clients: demoClients, catalog, instance: 'preview', second: 600, activeSuperIp, settings }
       return { ok: true, value }
     },

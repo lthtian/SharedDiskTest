@@ -41,7 +41,6 @@ private:
     std::string superIp;                        // 本次服务启动时选定的超管 IP。
     std::map<RestorePointId, std::shared_ptr<RestoreView>> restoreViews; // 共享只读视图。
     std::shared_ptr<LRUCache> cache;             // 整个导出卷共用的缓存。
-    CacheSourceId nextWritebackSource = 1;      // 本进程私有回写的缓存来源编号。
-    std::mutex mutex;                           // 保护挂载表、临时父点和编号分配。
+    std::mutex mutex;                           // 保护挂载表和还原点视图。
     std::map<std::string, Entry> views;          // 每个源 IP 的挂载状态。
 };

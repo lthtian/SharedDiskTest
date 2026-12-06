@@ -117,7 +117,7 @@ protected:
 
     void open(std::unique_ptr<VolumeSource> source) {
         view = std::make_shared<VolumeView>(std::move(source), (directory / L"test").wstring(),
-                                            std::make_shared<LRUCache>(), 1);
+                                            std::make_shared<LRUCache>());
     }
 
     uint32_t execute(uint16_t op, uint64_t offset, Bytes& bytes) {
@@ -155,13 +155,13 @@ TEST_F(DiskPortTest, ReadsRealFileAndOverlayAndFlushesBothFiles) {
     EXPECT_EQ(std::filesystem::file_size(indexPath()), sizeof(ByteRange));
 }
 
-TEST_F(DiskPortTest, SharedBaseMissesReadOnlyGapsAndEvictedPrivateDataRefills) {
+TEST_F(DiskPortTest, SharedBaseMissesReadOnlyGapsAndPrivateIoBypassesFullCache) {
     Bytes base(sourceBytes);
     for (size_t i = 0; i < base.size(); ++i) base[i] = static_cast<uint8_t>(i % 251);
     std::atomic<uint64_t> bytesRead{0};
     auto cache = std::make_shared<LRUCache>(base.size());
-    auto a = std::make_shared<VolumeView>(std::make_unique<CountedSource>(base, bytesRead), volumePath(L"test").wstring(), cache, 1);
-    auto b = std::make_shared<VolumeView>(std::make_unique<CountedSource>(base, bytesRead), volumePath(L"other").wstring(), cache, 2);
+    auto a = std::make_shared<VolumeView>(std::make_unique<CountedSource>(base, bytesRead), volumePath(L"test").wstring(), cache);
+    auto b = std::make_shared<VolumeView>(std::make_unique<CountedSource>(base, bytesRead), volumePath(L"other").wstring(), cache);
 
     uint64_t sequence = 0;
     auto read = [&](const std::shared_ptr<VolumeView>& target, uint32_t begin, uint32_t length, uint32_t cached) {
@@ -180,15 +180,17 @@ TEST_F(DiskPortTest, SharedBaseMissesReadOnlyGapsAndEvictedPrivateDataRefills) {
     TestRequest write(++sequence);
     Bytes payload(sector, 0xbe);
     ASSERT_EQ(write.submit(disk(), a, nbd::write, prefix + 2 * sector, payload).get(), 0u);
+    EXPECT_EQ(cache->usedBytes(), 5 * sector);
     Bytes mixed = firstFive;
     std::copy(payload.begin(), payload.end(), mixed.begin() + 2 * sector);
-    EXPECT_EQ(read(a, 0, 5 * sector, 5 * sector), mixed);
+    EXPECT_EQ(read(a, 0, 5 * sector, 4 * sector), mixed);
     EXPECT_EQ(read(b, 0, 5 * sector, 5 * sector), firstFive);
 
-    // B 读完基础卷后共享节点占满缓存，A 的私有节点被淘汰，连续两次读分别来自 RPD 和缓存。
+    // 共享数据占满缓存后，两次私有读取都从 RPD 完成，B 仍能命中整个基础卷。
     EXPECT_EQ(read(b, 0, sourceBytes, 5 * sector), base);
     EXPECT_EQ(read(a, 2 * sector, sector, 0), payload);
-    EXPECT_EQ(read(a, 2 * sector, sector, sector), payload);
+    EXPECT_EQ(read(a, 2 * sector, sector, 0), payload);
+    EXPECT_EQ(read(b, 0, sourceBytes, sourceBytes), base);
     EXPECT_EQ(bytesRead.load(), base.size());
 }
 

@@ -571,14 +571,14 @@ TEST_F(VolumeTest, SharesBaseCacheAcrossClientsAndReadsOnlyMissingRanges) {
     EXPECT_EQ(gate().bytesRead(), 5 * sector);
 }
 
-TEST_F(SmallCacheVolumeTest, PrivateCacheServesCommittedWritesAndRefillsAfterEviction) {
+TEST_F(SmallCacheVolumeTest, PrivateReadsUseCommittedFilesAndPreserveSharedCache) {
     auto a = connectFrom();
     auto b = connectFrom(secondIp);
     writeSector(a, prefix, 0x31);
     writeSector(b, prefix, 0x42);
     EXPECT_EQ(readFile(writeback(firstIp, ".rpd"), prefix, sector), Bytes(sector, 0x31));
 
-    // 锁住 A 已提交的回写区间。缓存读仍应成功，覆盖写必须经过文件并报告失败。
+    // 即使刚写成功，锁住 A 的私有区间也会阻止其回读，B 的私有文件仍可读取。
     Handle file{CreateFileW(writeback(firstIp, ".rpd").c_str(), GENERIC_READ,
                             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
                             OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)};
@@ -586,15 +586,14 @@ TEST_F(SmallCacheVolumeTest, PrivateCacheServesCommittedWritesAndRefillsAfterEvi
     OVERLAPPED lock{};
     lock.Offset = static_cast<DWORD>(prefix);
     ASSERT_TRUE(LockFileEx(file.value, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, sector, 0, &lock));
-    EXPECT_EQ(readDisk(a, prefix, sector), Bytes(sector, 0x31));
     Bytes attempted(sector, 0x55);
+    EXPECT_EQ(a.request(nbd::read, prefix, attempted.data(), sector), 5u);
     EXPECT_EQ(a.request(nbd::write, prefix, attempted.data(), sector), 5u);
-    EXPECT_EQ(readDisk(a, prefix, sector), Bytes(sector, 0x31));
     EXPECT_EQ(readDisk(b, prefix, sector), Bytes(sector, 0x42));
     ASSERT_TRUE(UnlockFileEx(file.value, 0, sector, 0, &lock));
     EXPECT_EQ(readFile(writeback(firstIp, ".rpd"), prefix, sector), Bytes(sector, 0x31));
 
-    // 共享卷的两个扇区占满缓存并淘汰两份私有数据。第一次回读 A 会重新缓存 RPD。
+    // 填满共享缓存后，A 的重复回读仍经过私有文件。
     const auto& base = baseContents();
     EXPECT_EQ(readDisk(b, prefix + sector, 2 * sector), Bytes(base.begin() + sector, base.begin() + 3 * sector));
     ASSERT_TRUE(LockFileEx(file.value, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, sector, 0, &lock));
@@ -602,7 +601,10 @@ TEST_F(SmallCacheVolumeTest, PrivateCacheServesCommittedWritesAndRefillsAfterEvi
     ASSERT_TRUE(UnlockFileEx(file.value, 0, sector, 0, &lock));
     EXPECT_EQ(readDisk(a, prefix, sector), Bytes(sector, 0x31));
     ASSERT_TRUE(LockFileEx(file.value, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, sector, 0, &lock));
-    EXPECT_EQ(readDisk(a, prefix, sector), Bytes(sector, 0x31));
+    EXPECT_EQ(a.request(nbd::read, prefix, attempted.data(), sector), 5u);
+    ASSERT_TRUE(UnlockFileEx(file.value, 0, sector, 0, &lock));
+    EXPECT_EQ(readDisk(a, prefix + sector, 2 * sector), Bytes(base.begin() + sector, base.begin() + 3 * sector));
+    EXPECT_EQ(gate().bytesRead(), 2 * sector);
 }
 
 TEST_F(VolumeTest, OverlapsReadsOnOneConnectionAndOrdersWriteAndFlush) {

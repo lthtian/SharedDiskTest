@@ -81,7 +81,8 @@ std::string ConsoleSnapshotPipe::snapshot() const {
     // 所有字符串均为服务端已校验的 IPv4 或盘符；不在此拼接用户输入的点名。
     out << "{\"version\":1,\"activeSuperIp\":\"" << activeSuperIp << "\",\"cacheMiB\":" << cacheMiB
         << ",\"cache\":{\"usedBytes\":" << stats.cacheUsedBytes << ",\"hitBytes\":" << sources.cacheHitBytes
-        << ",\"readBytes\":" << (sources.baseBytes + sources.restoreBytes + sources.writebackBytes) << '}'
+        << ",\"readBytes\":" << (sources.baseBytes + sources.restoreBytes)
+        << ",\"privateReadBytes\":" << sources.writebackBytes << '}'
         << ",\"pid\":" << GetCurrentProcessId() << ",\"startedAtMs\":" << stats.startedAtMs
         << ",\"sampledAtMs\":" << stats.sampledAtMs << ",\"ip\":\"" << ip << "\",\"port\":" << port
         << ",\"exportName\":\"" << exportName << "\",\"writeback\":\"" << writeback << "\",\"mounts\":" << stats.mounts

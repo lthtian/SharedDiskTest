@@ -24,20 +24,16 @@ inline HANDLE openOverlayFile(const std::wstring& path, DWORD disposition, DWORD
 class VolumeView {
 public:
     VolumeView(std::unique_ptr<VolumeSource> source, const std::wstring& path,
-               std::shared_ptr<LRUCache> lruCache, CacheSourceId privateSource,
+               std::shared_ptr<LRUCache> lruCache,
                std::shared_ptr<RestoreView> restore = {}, std::function<void()> onFirstWrite = {},
                bool resume = false)
-        : base(std::move(source)), cache(std::move(lruCache)), writebackSource(privateSource),
+        : base(std::move(source)), cache(std::move(lruCache)),
           stem(path), restore(std::move(restore)), onFirstWrite(std::move(onFirstWrite)) {
-        if (!privateSource || privateSource >= RestoreView::cacheNamespace)
-            throw std::runtime_error("invalid private cache source");
         if (this->restore && !this->restore->ranges.empty() && this->restore->ranges.back().end > size())
             throw std::runtime_error("restore view exceeds exported disk");
         if (resume) resumeOverlay();
         else if (!this->onFirstWrite) createOverlay();
     }
-
-    ~VolumeView() { cache->clear(writebackSource); }
 
     uint64_t size() const { return base.size(); }
 
@@ -72,7 +68,6 @@ public:
             healthy = false;
             throw std::system_error(indexError ? indexError : dataError, std::system_category(), "close writeback files");
         }
-        cache->clear(writebackSource);
     }
 
 private:
@@ -148,8 +143,7 @@ private:
 
     static constexpr logging::Module LOG{"Server.Writeback"};
     BaseVolume base;
-    std::shared_ptr<LRUCache> cache;        // 所有客户机及基础卷共用的缓存。
-    const CacheSourceId writebackSource; // 本次挂盘独占的私有回写缓存标识。
+    std::shared_ptr<LRUCache> cache;     // 跨客户机复用基础卷和已保存还原点。
     std::wstring stem;                   // 此客户机回写文件的共同路径前缀。
     std::shared_ptr<RestoreView> restore; // 挂盘时固定的还原点视图，可为空。
     std::function<void()> onFirstWrite;   // 首次创建超管回写时登记父点。

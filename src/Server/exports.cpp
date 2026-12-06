@@ -80,7 +80,7 @@ std::shared_ptr<VolumeView> Exports::openView(const std::string& peer) {
         onFirstWrite = [this, binding] { catalog.bindPending(binding); };
     }
     auto restore = loadPoint(config, point);
-    auto view = std::make_shared<VolumeView>(openSource(), stem, cache, nextWritebackSource++,
+    auto view = std::make_shared<VolumeView>(openSource(), stem, cache,
                                              std::move(restore), std::move(onFirstWrite), resume);
     LOG >> "mount ip=" >> peer >> " role=" >> (super ? "super" : "ordinary") >> " point=" >> point;
     return view;

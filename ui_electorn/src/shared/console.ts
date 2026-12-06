@@ -17,7 +17,7 @@ export type Client = Rates & {
 export type ServerInfo = Rates & {
   ip: string; port: number; exportName: string; uptime: string; mounts: number
   readBytes: number; writeBytes: number; peakInFlight: number; peakQueued: number; errors: number
-  cache?: { usedBytes: number; hitBytes: number; readBytes: number }
+  cache?: { usedBytes: number; hitBytes: number; readBytes: number; privateReadBytes?: number }
 }
 export type Snapshot = {
   instance: string; second: number; server: ServerInfo; clients: Client[]

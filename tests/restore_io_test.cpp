@@ -43,13 +43,15 @@ protected:
     }
 
     uint32_t execute(DiskPort& port, const std::shared_ptr<VolumeView>& view,
-                     uint16_t op, uint64_t offset, Bytes& data) {
+                     uint16_t op, uint64_t offset, Bytes& data, logging::IoDetails* details = nullptr) {
         const std::string peer = "127.0.0.1", volume = "F";
         DiskRequest request{peer, volume, 1, 0};
         std::promise<uint32_t> result;
         auto finished = result.get_future();
         port.submit(view, op, offset, data, request, [&](uint32_t error) { result.set_value(error); });
-        return finished.get();
+        const auto error = finished.get();
+        if (details) *details = request.io;
+        return error;
     }
 
 private:
@@ -64,22 +66,32 @@ TEST_F(RestoreIoTest, OneReadCrossesHeaderPrivateParentChildAndBase) {
     const std::map<uint64_t, std::wstring> paths{{1, path(L"one.rpd")}, {2, path(L"two.rpd")}};
     auto restore = std::make_shared<RestoreView>(ranges, paths);
     auto cache = std::make_shared<LRUCache>();
-    auto a = std::make_shared<VolumeView>(std::make_unique<FilledVolume>(), path(L"a"), cache, 1, restore);
-    auto b = std::make_shared<VolumeView>(std::make_unique<FilledVolume>(), path(L"b"), cache, 2, restore);
+    auto a = std::make_shared<VolumeView>(std::make_unique<FilledVolume>(), path(L"a"), cache, restore);
+    auto b = std::make_shared<VolumeView>(std::make_unique<FilledVolume>(), path(L"b"), cache, restore);
     DiskPort port;
     Bytes data(sector, 0x33);
     ASSERT_EQ(execute(port, a, nbd::write, prefix, data), 0u);
+    EXPECT_EQ(cache->usedBytes(), 0u);
 
     data.resize(6 * sector);
     Bytes expected;
     for (auto value : {0x00, 0x11, 0x33, 0x11, 0x22, 0x44})
         expected.insert(expected.end(), sector, static_cast<uint8_t>(value));
-    ASSERT_EQ(execute(port, a, nbd::read, prefix - 2 * sector, data), 0u);
+    logging::IoDetails details;
+    ASSERT_EQ(execute(port, a, nbd::read, prefix - 2 * sector, data, &details), 0u);
     EXPECT_EQ(data, expected);
+    EXPECT_EQ(details.writebackBytes, sector);
+    EXPECT_EQ(details.headerBytes, sector);
+    EXPECT_EQ(details.baseBytes + details.restoreBytes, 4 * sector);
+    EXPECT_EQ(details.cacheHitBytes, 0u);
+    EXPECT_EQ(cache->usedBytes(), 4 * sector);
 
     std::fill_n(expected.begin() + 2 * sector, sector, uint8_t{0x11});
-    ASSERT_EQ(execute(port, b, nbd::read, prefix - 2 * sector, data), 0u);
+    ASSERT_EQ(execute(port, b, nbd::read, prefix - 2 * sector, data, &details), 0u);
     EXPECT_EQ(data, expected);
+    EXPECT_EQ(details.writebackBytes, 0u);
+    EXPECT_EQ(details.baseBytes + details.restoreBytes, 5 * sector);
+    EXPECT_EQ(details.cacheHitBytes, 4 * sector);
 }
 
 TEST_F(RestoreIoTest, FirstWritePinsParentOnceAndReopenRestoresPrivateIndex) {
@@ -87,7 +99,7 @@ TEST_F(RestoreIoTest, FirstWritePinsParentOnceAndReopenRestoresPrivateIndex) {
     auto cache = std::make_shared<LRUCache>();
     auto registerParent = [&] { ++registrations; };
     auto open = [&](bool resume) {
-        return std::make_shared<VolumeView>(std::make_unique<FilledVolume>(), path(L"a"), cache, 1,
+        return std::make_shared<VolumeView>(std::make_unique<FilledVolume>(), path(L"a"), cache,
                                             nullptr, registerParent, resume);
     };
     Bytes data(sector);
@@ -115,7 +127,7 @@ TEST_F(RestoreIoTest, FirstWritePinsParentOnceAndReopenRestoresPrivateIndex) {
 TEST_F(RestoreIoTest, FailedParentRegistrationLeavesNoPartialPairAndCanRetry) {
     bool reject = true;
     auto view = std::make_shared<VolumeView>(std::make_unique<FilledVolume>(), path(L"a"),
-        std::make_shared<LRUCache>(), 1, nullptr, [&] {
+        std::make_shared<LRUCache>(), nullptr, [&] {
             if (reject) throw std::runtime_error("injected metadata failure");
         });
     DiskPort port;
