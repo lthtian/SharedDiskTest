@@ -1,4 +1,5 @@
 #include "nbd_server.hpp"
+#include "console_pipe.hpp"
 #include "raw_volume.hpp"
 #include "lru_cache.h"
 #include <charconv>
@@ -7,10 +8,16 @@
 static constexpr logging::Module LOG{"Server.NBD"};
 
 // 控制台回调只唤醒主线程，由主线程按顺序关闭两个 IOCP。
-static Handle stopEvent{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+static Handle stopEvent{nullptr};
 static BOOL WINAPI stopServer(DWORD signal) {
     if (signal != CTRL_C_EVENT && signal != CTRL_BREAK_EVENT) return FALSE;
     return SetEvent(stopEvent.value);
+}
+
+static std::wstring stopEventName(const std::wstring& pid, const std::wstring& started) {
+    if (pid.empty() || started.empty() || pid.find_first_not_of(L"0123456789") != pid.npos ||
+        started.find_first_not_of(L"0123456789") != started.npos) throw std::runtime_error("invalid server instance");
+    return L"Local\\SharedDiskTest.Stop." + pid + L"." + started;
 }
 
 static std::wstring driveName(std::wstring drive) {
@@ -130,6 +137,11 @@ static std::shared_ptr<Exports> openExport(const wchar_t* source, const wchar_t*
 int wmain(int argc, wchar_t** argv) {
     logging::initialize(L"mini-server.log", false, true);
     try {
+        if (argc == 4 && std::wstring_view(argv[1]) == L"console-stop") {
+            Handle event{OpenEventW(EVENT_MODIFY_STATE, FALSE, stopEventName(argv[2], argv[3]).c_str())};
+            if (!event.value || !SetEvent(event.value)) throwLastWin32Error("signal server shutdown");
+            return 0;
+        }
         if (argc >= 2 && (std::wstring_view(argv[1]) == L"points" || std::wstring_view(argv[1]) == L"set-super-ip")) {
             manageRestorePoints(argc, argv);
             return 0;
@@ -154,10 +166,20 @@ int wmain(int argc, wchar_t** argv) {
         if (listen(listener.fd, 8) != 0) {
             throw std::runtime_error("listen failed");
         }
-        if (!stopEvent.value) throw std::runtime_error("create shutdown event failed");
         const auto exports = openExport(argv[4], argv[6], cacheBytes);
         NbdServer server(std::move(listener), exports);
-        if (!SetConsoleCtrlHandler(stopServer, TRUE)) throwLastWin32Error("set shutdown handler");
+        const auto eventName = stopEventName(std::to_wstring(GetCurrentProcessId()), std::to_wstring(server.statistics().startedAtMs));
+        stopEvent.value = CreateEventW(nullptr, TRUE, FALSE, eventName.c_str());
+        if (!stopEvent.value) throwLastWin32Error("create shutdown event");
+        std::optional<ConsoleSnapshotPipe> console;
+        try {
+            console.emplace([&server] { return server.statistics(); }, logging::utf8(ip), ntohs(address.sin_port),
+                            exports->name(), logging::utf8(driveName(argv[6])), exports->activeSuperIp(), cacheBytes / (1024 * 1024));
+        } catch (const std::exception& e) {
+            LOG.error() >> "console unavailable: " >> e.what();
+        }
+        const BOOL hasConsoleHandler = SetConsoleCtrlHandler(stopServer, TRUE);
+        if (!hasConsoleHandler && GetLastError() != ERROR_INVALID_HANDLE) throwLastWin32Error("set shutdown handler");
         LOG >> "ready: listen=" >> ip >> ':' >> port >> " export=" >> exports->name() >> " bytes=" >> exports->size();
         uint64_t loggedActivity = 0;
         const DWORD interval = logging::summaryEnabled ? 1000 : INFINITE;
@@ -169,7 +191,7 @@ int wmain(int argc, wchar_t** argv) {
             loggedActivity = snapshot.lastActivityAtMs;
         }
         if (logging::summaryEnabled) logServerStats(server.statistics());
-        SetConsoleCtrlHandler(stopServer, FALSE);
+        if (hasConsoleHandler) SetConsoleCtrlHandler(stopServer, FALSE);
         return 0;
     } catch (const std::exception& e) {
         LOG.error() >> e.what();

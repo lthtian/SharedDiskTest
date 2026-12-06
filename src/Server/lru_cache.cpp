@@ -15,6 +15,11 @@ CacheNode::CacheNode(CacheKey key, const uint8_t* input, size_t length)
 
 LRUCache::LRUCache(size_t capacity) : capacity(capacity) {}
 
+size_t LRUCache::usedBytes() const {
+    std::lock_guard<std::mutex> guard(mutex);
+    return used;
+}
+
 CacheReadSpan LRUCache::read(CacheSourceId source, uint64_t offset, uint8_t* output, size_t length) {
     if (!length || !capacity) return {length, false};
     std::lock_guard<std::mutex> guard(mutex);

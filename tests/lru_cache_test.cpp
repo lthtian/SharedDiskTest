@@ -45,16 +45,19 @@ TEST(LRUCacheTest, EvictsByGlobalRecencyAndChargesOnlyNewBytes) {
     cache.store(1, 0, bytes, 4);
     cache.store(2, 0, bytes, 3);
     cache.store(0, 1, bytes, 2); // 覆盖已有数据，使共享节点成为最近访问项。
+    EXPECT_EQ(cache.usedBytes(), 10u);
     ASSERT_TRUE(hitAt(cache, 1, 0));
     ASSERT_TRUE(hitAt(cache, 2, 0));
     ASSERT_TRUE(hitAt(cache, 0, 0));
 
     cache.store(2, 16, bytes, 5); // 需要释放 5 字节，先后淘汰 4 和 3 字节的两个冷节点。
+    EXPECT_EQ(cache.usedBytes(), 8u);
     EXPECT_FALSE(hitAt(cache, 1, 0));
     EXPECT_FALSE(hitAt(cache, 2, 0));
     EXPECT_TRUE(hitAt(cache, 0, 0));
     EXPECT_TRUE(hitAt(cache, 2, 16));
     cache.clear(2);
+    EXPECT_EQ(cache.usedBytes(), 3u);
     EXPECT_FALSE(hitAt(cache, 2, 16));
     EXPECT_TRUE(hitAt(cache, 0, 0));
 }
@@ -83,6 +86,7 @@ TEST(LRUCacheTest, BypassCannotReturnStaleOverlappingData) {
     const uint8_t bytes[] = {1, 2, 3};
     LRUCache disabled(0);
     disabled.store(1, 0, bytes, 2);
+    EXPECT_EQ(disabled.usedBytes(), 0u);
     EXPECT_FALSE(hitAt(disabled, 1, 0));
 
     LRUCache cache(2);

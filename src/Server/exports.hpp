@@ -14,7 +14,9 @@ public:
 
     const std::string& name() const { return volumeName; }
     uint64_t size() const { return byteSize; }
+    size_t cacheUsedBytes() const { return cache->usedBytes(); }
     bool isSuper(const std::string& peer) const { return peer == superIp; }
+    const std::string& activeSuperIp() const { return superIp; }
     bool tryReserveConnection();
     void releaseConnection() { --connections; }
 

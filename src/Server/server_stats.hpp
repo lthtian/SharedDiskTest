@@ -41,6 +41,7 @@ struct ServerStatsSnapshot {
     uint64_t sampledAtMs = 0, startedAtMs = 0;
     uint64_t lastActivityAtMs = 0;   // 最近一次挂盘、卸盘、磁盘完成或上报。
     uint64_t mounts = 0;             // 服务端启动以来成功挂盘次数。
+    uint64_t cacheUsedBytes = 0;     // 当前导出卷 LRU 中的有效数据字节。
     TrafficStats total;              // 包含已断开连接，峰值按同时发生的请求计算。
     ClientStats clients;             // 所有连接已上报的客户机侧累计。
     std::vector<ConnectionStats> connections; // 当前成功挂盘的所有连接。

@@ -364,12 +364,13 @@ private:
 // ============================================================================
 
 struct NbdServer::State {
-    State(Socket listener, std::shared_ptr<Exports> exports) {
-        network.start(std::move(listener), [this, exports](std::shared_ptr<NetworkConnection> connection) {
+    State(Socket listener, std::shared_ptr<Exports> volumeExports) : exports(std::move(volumeExports)) {
+        network.start(std::move(listener), [this](std::shared_ptr<NetworkConnection> connection) {
             std::make_shared<NbdSession>(std::move(connection), exports, disk, stats)->start();
         });
     }
     ~State() { network.stop(); }
+    const std::shared_ptr<Exports> exports; // 接受挂盘请求并提供共享缓存占用。
     ServerStats stats;   // 最后析构，覆盖所有断线回调。
     NetworkPort network; // 先停止连接。端口对象一直存活到磁盘回调全部收回。
     DiskPort disk;       // 析构时收完已提交的任务。
@@ -378,5 +379,9 @@ struct NbdServer::State {
 NbdServer::NbdServer(Socket listener, std::shared_ptr<Exports> exports)
     : state(std::make_unique<State>(std::move(listener), std::move(exports))) {}
 NbdServer::~NbdServer() = default;
-ServerStatsSnapshot NbdServer::statistics() const { return state->stats.snapshot(); }
+ServerStatsSnapshot NbdServer::statistics() const {
+    auto snapshot = state->stats.snapshot();
+    snapshot.cacheUsedBytes = state->exports->cacheUsedBytes();
+    return snapshot;
+}
 std::optional<ConnectionStats> NbdServer::statistics(uint64_t id) const { return state->stats.snapshot(id); }

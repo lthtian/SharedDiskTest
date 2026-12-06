@@ -35,6 +35,8 @@
   </PropertyGroup>
   <ItemGroup>
     <ClCompile Include="server.cpp" />
+    <ClCompile Include="console_pipe.cpp" />
+    <ClInclude Include="console_pipe.hpp" />
     <ClCompile Include="exports.cpp" />
     <ClCompile Include="restore_catalog.cpp" />
     <ClInclude Include="restore_catalog.hpp" />

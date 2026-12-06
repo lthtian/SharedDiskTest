@@ -1,0 +1,28 @@
+{
+  "name": "shareddisk-console",
+  "version": "0.1.0",
+  "private": true,
+  "description": "SharedDiskTest 服务端控制台",
+  "main": "out/main/index.js",
+  "scripts": {
+    "dev": "electron-vite dev",
+    "typecheck": "tsc --noEmit",
+    "build": "npm run typecheck && electron-vite build && node scripts/make-preview.mjs",
+    "start": "electron .",
+    "pack": "npm run build && node scripts/pack.mjs"
+  },
+  "dependencies": {
+    "react": "18.3.1",
+    "react-dom": "18.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "20.19.42",
+    "@types/react": "18.3.31",
+    "@types/react-dom": "18.3.7",
+    "@vitejs/plugin-react": "4.7.0",
+    "electron": "28.3.3",
+    "electron-vite": "2.3.0",
+    "typescript": "5.9.3",
+    "vite": "5.4.21"
+  }
+}

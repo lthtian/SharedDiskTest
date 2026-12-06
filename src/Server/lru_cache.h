@@ -42,6 +42,7 @@ public:
     static constexpr size_t defaultCapacity = 256 * 1024 * 1024;
 
     explicit LRUCache(size_t capacity = defaultCapacity);
+    size_t usedBytes() const;
 
     CacheReadSpan read(CacheSourceId source, uint64_t offset, uint8_t* output, size_t length);
 
@@ -71,7 +72,7 @@ private:
 
     const size_t capacity; // 数据容量上限，按有效字节计量。
     size_t used = 0;       // 当前所有节点的有效字节总数。
-    std::mutex mutex;      // 保护区间索引、数据及全局访问顺序。
+    mutable std::mutex mutex; // 保护区间索引、数据及全局访问顺序。
     CacheNodeList list;    // 链首最近使用，链尾最先淘汰。
     CacheIndex index;      // 按来源和区间起点索引同一批节点。
 };

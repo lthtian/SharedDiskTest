@@ -15,6 +15,17 @@
 
 可执行文件位于 `out\x64\Debug\` 或 `out\x64\Release\`。需要复制到实验 VM 时可使用 Release 构建。驱动工程通过 MSBuild 编译 Storport miniport，与客户端共用 WNBD 0.7.0 的接口头。每个配置的 `Driver\` 子目录包含 `wnbd.sys`、`wnbd.inf` 和调试符号。
 
+## 服务端桌面控制台
+
+双击 `ui_electorn\out\SharedDiskConsole\SharedDiskConsole.exe` 并确认 Windows 管理员权限提示。已有服务端时控制台直接连接；首次启动可在界面填写监听 IP、端口、共享盘、回写盘和缓存，再点击「启动服务端」。默认参数为 `192.168.234.1 11809 --source F: --writeback D: --cache-mib 256`，缓存填 0 可关闭。控制台在后台启动随包提供的 `mini-server.exe`，每秒读取快照。关闭窗口后后台继续运行。可在总览选择「停止服务端」正常结束服务，再从界面重新启动。若有多个实例，用 `SharedDiskConsole.exe --server=192.168.234.1:11809` 选择监听地址。
+
+- 服务端总览展示本次运行累计和读写速率。趋势从控制台连接时开始采样，可查看最近 30 秒、1 分钟或 10 分钟，尚未采集的区间留空。
+- 客户机页列出当前挂盘连接，包含服务端观测和客户机上报。服务端 P95 使用最近十个完整秒，客户机 P95 使用该连接上报的累计样本。
+- 客户机详情中的「设为超管」沿用 `set-super-ip`。每个导出配置只有一个超管 IP，重启服务端后采用新配置。人形图标表示本次运行已生效的超管，电脑图标表示普通客户机。改选后到重启前，详情另行显示待生效状态。需要保留原超管的修改时，请先卸盘并发布还原点。
+- 还原点页读取此实例回写盘中的 `kimage_test\restore_points.json`。切换和创建调用已有的 `points use` 和 `points create` 命令，以当前控制台用户权限执行。超管卸盘并留下待发布回写后即可建点。
+
+前端源码位于 `ui_electorn`。在此目录执行 `npm ci` 后，可用 `npm run dev` 开发或 `npm run build` 后用 `npm start` 启动。生成可分发目录时，先编译 **Server Release x64**，再运行 `npm run pack`，复制整个 `out\SharedDiskConsole` 文件夹。浏览器打开 `preview.html` 可查看演示数据。
+
 IoTests 从相邻目录 `..\Dependencies\googletest-1.14.0` 读取 GoogleTest 头文件和 x64 v141 静态库。可通过 MSBuild 属性 `GoogleTestRoot` 和 `GoogleTestLibDir` 指定其他位置。Debug 和 Release 库分别匹配 `/MDd` 和 `/MD`。
 
 ## 虚拟磁盘驱动
