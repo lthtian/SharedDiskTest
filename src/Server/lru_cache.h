@@ -35,10 +35,11 @@ private:
 using CacheNodeList = std::list<CacheNode>;
 using CacheIndex = std::map<CacheKey, CacheNodeList::iterator>;
 
-// 一个导出卷共用一条 LRU。来源 0 表示基础卷，每个已保存还原点使用独立来源。
+// 两个导出共用 LRU，基础卷和各个已保存还原点使用不同来源标识。
 class LRUCache {
 public:
     static constexpr CacheSourceId baseSource = 0;
+    static constexpr CacheSourceId gameSource = 1;
     static constexpr size_t defaultCapacity = 256 * 1024 * 1024;
 
     explicit LRUCache(size_t capacity = defaultCapacity);

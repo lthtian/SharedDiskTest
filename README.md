@@ -36,6 +36,22 @@ Driver 项目使用 x64 WDK 内核头文件和库，默认从 Windows Kits 10 �
 
 宿主机可运行 `out\x64\Debug\io-test.exe --gtest_filter=DriverOpcode.*` 检查驱动使用的 SCSI 命令分派。驱动安装、磁盘枚举和实际挂盘读写需要在客户机 VM 验证。
 
+## 双盘运行方式
+
+宿主机使用 `F:` 作为镜像盘、`G:` 作为游戏盘，两个卷共用 `D:\kimage_test` 中的回写存储。在管理员终端启动一次服务端。
+
+```cmd
+.\out\x64\Release\mini-server.exe 192.168.234.1 11809 --image F: --game G: --writeback D:
+```
+
+客户机在管理员终端启动一次客户端。Windows 自动分配两个盘符。`unmap image` 和 `unmap game` 分别卸载对应的盘。使用 Windows 服务时，服务的启动命令采用 `service 192.168.234.1 11809 image game`。
+
+```cmd
+mini-client.exe map 192.168.234.1 11809 image game
+```
+
+双盘启动时，`--local-writeback-mib` 应用于游戏盘，镜像盘将写入转发到服务端，以便超管建点。`set-super-ip` 和 `points` 管理镜像盘。
+
 ## 第一阶段运行方式
 
 **宿主机。** 在管理员命令提示符（CMD）中进入项目目录，启动服务端。以下示例使用测试网卡 `192.168.234.1`、源卷 `F:` 和回写盘 `D:`。端口 `11809` 可与旧实验使用的 `10809` 并存。真实卷模式要求源卷采用 512 字节逻辑扇区，回写盘支持稀疏文件。实验期间让基础卷的内容保持稳定。

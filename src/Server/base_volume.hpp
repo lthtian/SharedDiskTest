@@ -16,12 +16,16 @@ public:
 // 为虚拟盘合成 MBR 和填充区，源卷内容从虚拟盘的 1 MiB 处开始。
 class BaseVolume {
 public:
-    explicit BaseVolume(std::unique_ptr<VolumeSource> input) : source(std::move(input)) {
+    static constexpr uint32_t imageSignature = 0x574E4244;
+    static constexpr uint32_t gameSignature = 0x474E4244;
+
+    explicit BaseVolume(std::unique_ptr<VolumeSource> input, uint32_t signature = imageSignature)
+        : source(std::move(input)) {
         const auto length = source->length();
         if (length == 0 || length % sectorSize != 0) {
             throw std::runtime_error("invalid volume length");
         }
-        makeMbr(length);
+        makeMbr(length, signature);
         byteSize = partitionOffset + length;
     }
 
@@ -38,14 +42,13 @@ public:
     }
 
 private:
-    void makeMbr(uint64_t length) {
+    void makeMbr(uint64_t length, uint32_t signature) {
         const auto startLba = static_cast<uint32_t>(partitionOffset / sectorSize);
         const uint64_t sectors = length / sectorSize;
         if (sectors > UINT32_MAX - startLba) {
             throw std::runtime_error("selected range does not fit the MBR layout");
         }
         const auto sectorCount = static_cast<uint32_t>(sectors);
-        const uint32_t signature = 0x574E4244;
         std::memcpy(mbr.data() + 440, &signature, sizeof(signature));
 
         uint8_t* entry = mbr.data() + 446;

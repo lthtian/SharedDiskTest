@@ -188,9 +188,17 @@ protected:
 
     RestoreCatalog management() const { return RestoreCatalog(directory.wstring()); }
 
-    void startServer() {
+    void startServer(bool dual = false) {
         server.reset();
-        auto exports = std::make_shared<Exports>("F", directory.wstring(), prepareSource(directory), cacheCapacity);
+        auto cache = std::make_shared<LRUCache>(cacheCapacity);
+        auto exports = std::make_shared<Exports>("F", directory.wstring(), prepareSource(directory), cacheCapacity,
+                                                 dual ? "image" : "", false, cache);
+        std::shared_ptr<Exports> game;
+        if (dual) {
+            game = std::make_shared<Exports>("G", directory.wstring(),
+                [this] { return std::make_unique<MemorySource>(gameBytes, readGate); },
+                cacheCapacity, "game", true, cache);
+        }
 
         Socket listener(WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, nullptr, 0, WSA_FLAG_OVERLAPPED));
         address = endpoint(firstIp, "1");
@@ -199,7 +207,7 @@ protected:
         ASSERT_EQ(bind(listener.fd, reinterpret_cast<sockaddr*>(&address), length), 0);
         ASSERT_EQ(getsockname(listener.fd, reinterpret_cast<sockaddr*>(&address), &length), 0);
         ASSERT_EQ(listen(listener.fd, 2), 0);
-        server = std::make_unique<NbdServer>(std::move(listener), std::move(exports));
+        server = std::make_unique<NbdServer>(std::move(listener), std::move(exports), std::move(game));
     }
 
     void TearDown() override {
@@ -213,8 +221,8 @@ protected:
         EXPECT_TRUE(std::filesystem::remove(directory));
     }
 
-    std::filesystem::path writeback(const char* ip, const char* extension) const {
-        return directory / (std::string(ip) + "_F" + extension);
+    std::filesystem::path writeback(const char* ip, const char* extension, char drive = 'F') const {
+        return directory / (std::string(ip) + "_" + drive + extension);
     }
 
     Socket connectSocket(const char* ip = firstIp) {
@@ -289,6 +297,7 @@ private:
     sockaddr_in address{};
     const Bytes baseBytes = patternedBase();
     ReadGate readGate;
+    const Bytes gameBytes = Bytes(baseSize, 0xd3); // 与镜像盘不同的同偏移数据。
     std::unique_ptr<NbdServer> server;
     std::filesystem::path directory;
     const size_t cacheCapacity;  // 用例控制的服务端全局缓存上限。
@@ -430,6 +439,33 @@ private:
         return [path] { return std::make_unique<FileSource>(path); };
     }
 };
+
+TEST_F(VolumeTest, SameClientMountsBothVolumesAndOnlyImageCanPublish) {
+    auto catalog = management();
+    catalog.setSuperIp(firstIp);
+    startServer(true);
+    {
+        auto image = connectFrom(firstIp, "image");
+        auto game = connectFrom(firstIp, "game");
+        const auto imageMbr = readDisk(image, 0, sector);
+        const auto gameMbr = readDisk(game, 0, sector);
+        EXPECT_NE(number(imageMbr.data() + 440, 4), number(gameMbr.data() + 440, 4));
+        EXPECT_EQ(readDisk(image, prefix, sector), Bytes(baseContents().begin(), baseContents().begin() + sector));
+        EXPECT_EQ(readDisk(game, prefix, sector), Bytes(sector, 0xd3));
+        writeSector(image, prefix, 0xa1);
+        writeSector(game, prefix, 0xb2);
+        ASSERT_EQ(image.request(nbd::finishSession, 0, nullptr, 0), 0u);
+        EXPECT_EQ(readDisk(game, prefix, sector), Bytes(sector, 0xb2));
+        ASSERT_EQ(game.request(nbd::finishSession, 0, nullptr, 0), 0u);
+    }
+    EXPECT_FALSE(std::filesystem::exists(writeback(firstIp, ".rpd", 'G')));
+    ASSERT_TRUE(std::filesystem::exists(writeback(firstIp, ".rpd")));
+    catalog.create(firstIp, L"dual-volume");
+    auto image = connectFrom(firstIp, "image");
+    auto game = connectFrom(firstIp, "game");
+    EXPECT_EQ(readDisk(image, prefix, sector), Bytes(sector, 0xa1));
+    EXPECT_EQ(readDisk(game, prefix, sector), Bytes(sector, 0xd3));
+}
 
 TEST_F(VolumeTest, SuperPublishesOfflineAndKeepsItsOriginalParentAcrossRestart) {
     auto catalog = management();

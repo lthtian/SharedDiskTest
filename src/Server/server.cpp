@@ -107,7 +107,15 @@ static size_t parseCacheBytes(std::string_view value) {
     return mib * bytesPerMiB;
 }
 
-static std::shared_ptr<Exports> openExport(const wchar_t* source, const wchar_t* writeback, size_t cacheBytes) {
+static std::wstring volumeId(const std::wstring& drive) {
+    wchar_t id[MAX_PATH];
+    if (!GetVolumeNameForVolumeMountPointW((drive + L"\\").c_str(), id, MAX_PATH))
+        throwLastWin32Error("query volume ID");
+    return id;
+}
+
+static std::shared_ptr<Exports> openExport(const wchar_t* source, const wchar_t* writeback, size_t cacheBytes,
+                                          const std::shared_ptr<LRUCache>& cache, std::string name, bool game = false) {
     const auto drive = driveName(source);
     const auto target = driveName(writeback);
     if (drive == target) {
@@ -115,14 +123,7 @@ static std::shared_ptr<Exports> openExport(const wchar_t* source, const wchar_t*
     }
 
     // 两个不同的盘符也可能指向同一个卷，继续核对 Windows 卷标识。
-    wchar_t baseId[MAX_PATH], targetId[MAX_PATH];
-    if (!GetVolumeNameForVolumeMountPointW((drive + L"\\").c_str(), baseId, MAX_PATH)) {
-        throwLastWin32Error("source volume ID");
-    }
-    if (!GetVolumeNameForVolumeMountPointW((target + L"\\").c_str(), targetId, MAX_PATH)) {
-        throwLastWin32Error("writeback volume ID");
-    }
-    if (_wcsicmp(baseId, targetId) == 0) {
+    if (_wcsicmp(volumeId(drive).c_str(), volumeId(target).c_str()) == 0) {
         throw std::runtime_error("source and writeback refer to the same volume");
     }
 
@@ -131,7 +132,7 @@ static std::shared_ptr<Exports> openExport(const wchar_t* source, const wchar_t*
     exportLog >> "initialize source=" >> drive >> " writeback=" >> directory >> " cache_limit_bytes=" >> cacheBytes;
     // 将打开真实卷的方式交给 Exports，由它在创建视图时取得各自的只读句柄。
     return std::make_shared<Exports>(std::string(1, static_cast<char>(drive.front())), directory,
-        [drive] { return std::make_unique<RawVolume>(drive); }, cacheBytes);
+        [drive] { return std::make_unique<RawVolume>(drive); }, cacheBytes, std::move(name), game, cache);
 }
 
 int wmain(int argc, wchar_t** argv) {
@@ -146,13 +147,22 @@ int wmain(int argc, wchar_t** argv) {
             manageRestorePoints(argc, argv);
             return 0;
         }
-        const char* usage = "usage: mini-server <bind-ipv4> <port> --source F: --writeback D: [--cache-mib N]";
-        const bool withCacheSize = argc == 9 && std::wstring_view(argv[7]) == L"--cache-mib";
-        if ((argc != 7 && !withCacheSize) || std::wstring_view(argv[3]) != L"--source" ||
-            std::wstring_view(argv[5]) != L"--writeback") {
+        const char* usage = "usage: mini-server <bind-ipv4> <port> (--image F: --game G: | --source F:) "
+                            "--writeback D: [--cache-mib N]";
+        if (argc < 7) throw std::runtime_error(usage);
+        const std::wstring_view mode = argv[3];
+        const bool dual = mode == L"--image";
+        const int writebackOption = dual ? 7 : 5;
+        const int required = writebackOption + 2;
+        const bool withCacheSize = argc == required + 2 && std::wstring_view(argv[required]) == L"--cache-mib";
+        if ((argc != required && !withCacheSize) || (mode != L"--source" && !dual) ||
+            (dual && std::wstring_view(argv[5]) != L"--game") ||
+            std::wstring_view(argv[writebackOption]) != L"--writeback")
             throw std::runtime_error(usage);
-        }
-        const size_t cacheBytes = withCacheSize ? parseCacheBytes(logging::utf8(argv[8])) : LRUCache::defaultCapacity;
+        const auto writeback = argv[writebackOption + 1];
+        const size_t cacheBytes = withCacheSize ? parseCacheBytes(logging::utf8(argv[required + 1])) : LRUCache::defaultCapacity;
+        if (dual && _wcsicmp(volumeId(driveName(argv[4])).c_str(), volumeId(driveName(argv[6])).c_str()) == 0)
+            throw std::runtime_error("image and game must use distinct volumes");
 
         Winsock runtime;
         const std::wstring ip(argv[1]), port(argv[2]);
@@ -166,21 +176,24 @@ int wmain(int argc, wchar_t** argv) {
         if (listen(listener.fd, 8) != 0) {
             throw std::runtime_error("listen failed");
         }
-        const auto exports = openExport(argv[4], argv[6], cacheBytes);
-        NbdServer server(std::move(listener), exports);
+        const auto cache = std::make_shared<LRUCache>(cacheBytes);
+        const auto exports = openExport(argv[4], writeback, cacheBytes, cache, dual ? "image" : "");
+        const auto game = dual ? openExport(argv[6], writeback, cacheBytes, cache, "game", true) : nullptr;
+        NbdServer server(std::move(listener), exports, game);
         const auto eventName = stopEventName(std::to_wstring(GetCurrentProcessId()), std::to_wstring(server.statistics().startedAtMs));
         stopEvent.value = CreateEventW(nullptr, TRUE, FALSE, eventName.c_str());
         if (!stopEvent.value) throwLastWin32Error("create shutdown event");
         std::optional<ConsoleSnapshotPipe> console;
         try {
             console.emplace([&server] { return server.statistics(); }, logging::utf8(ip), ntohs(address.sin_port),
-                            exports->name(), logging::utf8(driveName(argv[6])), exports->activeSuperIp(), cacheBytes / (1024 * 1024));
+                            exports->name(), logging::utf8(driveName(writeback)), exports->activeSuperIp(), cacheBytes / (1024 * 1024));
         } catch (const std::exception& e) {
             LOG.error() >> "console unavailable: " >> e.what();
         }
         const BOOL hasConsoleHandler = SetConsoleCtrlHandler(stopServer, TRUE);
         if (!hasConsoleHandler && GetLastError() != ERROR_INVALID_HANDLE) throwLastWin32Error("set shutdown handler");
         LOG >> "ready: listen=" >> ip >> ':' >> port >> " export=" >> exports->name() >> " bytes=" >> exports->size();
+        if (game) LOG >> "ready: export=" >> game->name() >> " bytes=" >> game->size();
         uint64_t loggedActivity = 0;
         const DWORD interval = logging::summaryEnabled ? 1000 : INFINITE;
         while (WaitForSingleObject(stopEvent.value, interval) == WAIT_TIMEOUT) {

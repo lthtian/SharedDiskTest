@@ -10,10 +10,14 @@ constexpr size_t sector = 512;
 
 class FilledVolume final : public VolumeSource {
 public:
+    explicit FilledVolume(uint8_t fill = 0x44) : fill(fill) {}
     uint64_t length() const override { return 8 * sector; }
     void read(uint64_t, uint8_t* output, uint32_t length) override {
-        std::fill_n(output, length, uint8_t{0x44});
+        std::fill_n(output, length, fill);
     }
+
+private:
+    uint8_t fill; // 模拟基础卷中的字节。
 };
 
 class RestoreIoTest : public testing::Test {
@@ -57,6 +61,45 @@ protected:
 private:
     std::filesystem::path directory; // 每个测试独占的临时目录。
 };
+
+TEST_F(RestoreIoTest, DualVolumeSharesCacheWithoutSharingDataOrPublishRights) {
+    const std::string ip = "127.0.0.1";
+    RestoreCatalog catalog(path(L""));
+    catalog.setSuperIp(ip);
+    auto cache = std::make_shared<LRUCache>();
+    Exports image("F", path(L""), [] { return std::make_unique<FilledVolume>(); },
+                  LRUCache::defaultCapacity, "image", false, cache);
+    Exports game("G", path(L""), [] { return std::make_unique<FilledVolume>(uint8_t{0x55}); },
+                 LRUCache::defaultCapacity, "game", true, cache);
+    auto owner = std::make_shared<int>(0);
+    auto imageView = image.attach("image", ip, owner);
+    auto gameView = game.attach("game", ip, owner);
+    ASSERT_TRUE(imageView && gameView);
+    DiskPort port;
+    Bytes data(sector);
+    ASSERT_EQ(execute(port, imageView, nbd::read, prefix, data), 0u);
+    EXPECT_EQ(data, Bytes(sector, 0x44));
+    ASSERT_EQ(execute(port, gameView, nbd::read, prefix, data), 0u);
+    EXPECT_EQ(data, Bytes(sector, 0x55));
+    data.assign(sector, 0xa1);
+    ASSERT_EQ(execute(port, imageView, nbd::write, prefix, data), 0u);
+    data.assign(sector, 0xb2);
+    ASSERT_EQ(execute(port, gameView, nbd::write, prefix, data), 0u);
+    image.finishSession(ip, *imageView, DiskRequest{ip, "image", 1, 0});
+    game.finishSession(ip, *gameView, DiskRequest{ip, "game", 2, 0});
+    EXPECT_FALSE(std::filesystem::exists(path(L"127.0.0.1_G.rpd")));
+    imageView.reset();
+    owner.reset();
+    catalog.create(ip, L"dual-volume");
+    owner = std::make_shared<int>(0);
+    imageView = image.attach("image", ip, owner);
+    gameView = game.attach("game", ip, owner);
+    ASSERT_TRUE(imageView && gameView);
+    ASSERT_EQ(execute(port, imageView, nbd::read, prefix, data), 0u);
+    EXPECT_EQ(data, Bytes(sector, 0xa1));
+    ASSERT_EQ(execute(port, gameView, nbd::read, prefix, data), 0u);
+    EXPECT_EQ(data, Bytes(sector, 0x55));
+}
 
 TEST_F(RestoreIoTest, OneReadCrossesHeaderPrivateParentChildAndBase) {
     writeFile(L"one.rpd", prefix - sector, 3 * sector, 0x11);

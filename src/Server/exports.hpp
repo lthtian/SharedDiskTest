@@ -10,12 +10,13 @@ using OpenSourceFunc = std::function<std::unique_ptr<VolumeSource>()>;
 class Exports {
 public:
     Exports(std::string name, std::wstring writebackDirectory, OpenSourceFunc sourceFactory,
-            size_t cacheCapacity = LRUCache::defaultCapacity);
+            size_t cacheCapacity = LRUCache::defaultCapacity, std::string exportName = {},
+            bool gameVolume = false, std::shared_ptr<LRUCache> sharedCache = {});
 
-    const std::string& name() const { return volumeName; }
+    const std::string& name() const { return exportName; }
     uint64_t size() const { return byteSize; }
     size_t cacheUsedBytes() const { return cache->usedBytes(); }
-    bool isSuper(const std::string& peer) const { return peer == superIp; }
+    bool isSuper(const std::string& peer) const { return !superIp.empty() && peer == superIp; }
     const std::string& activeSuperIp() const { return superIp; }
     bool tryReserveConnection();
     void releaseConnection() { --connections; }
@@ -33,7 +34,9 @@ private:
         std::weak_ptr<void> owner;                // 会话及其在途请求持有挂盘资格。
     };
     std::atomic<unsigned> connections{0};       // 已占用的网络连接数。
-    const std::string volumeName;               // NBD 导出名，与源卷盘符对应。
+    const std::string volumeName;               // 源卷盘符，用于配置和回写文件。
+    const std::string exportName;               // 客户机请求的 NBD 导出名。
+    const bool gameVolume;                     // 游戏卷采用普通回写规则。
     const uint64_t byteSize;                    // 含合成盘头的容量。
     const std::wstring directory;               // 回写及还原点目录。
     OpenSourceFunc openSource;                  // 为每个挂载打开只读源卷。

@@ -1,14 +1,17 @@
 #include "mapping.hpp"
 #include "dispatch.hpp"
 #include <thread>
+#include <array>
+#include <atomic>
 
 namespace {
 constexpr wchar_t serviceName[] = L"SharedDiskTestClient";
 constexpr logging::Module LOG{"Client.Service"};
 SERVICE_STATUS_HANDLE registration;
-HANDLE stopEvent, shutdownEvent;
+std::array<HANDLE, 2> stopEvents{}; // 每块盘分别处理停止请求。
+HANDLE shutdownEvent;              // 两块盘共用预关机通知。
 sockaddr_in serverAddress{};
-std::string exportName;
+std::vector<std::string> exports;   // 服务管理的导出名。
 uint64_t localWritebackBytes{}; // 当前挂盘会话的本地回写容量上限，单位为字节。
 
 void report(DWORD state, DWORD error = NO_ERROR) {
@@ -28,7 +31,9 @@ void report(DWORD state, DWORD error = NO_ERROR) {
 // SCM 回调只通知服务线程，由服务线程处理卸盘和会话清理。
 DWORD WINAPI control(DWORD code, DWORD, void*, void*) {
     if (code == SERVICE_CONTROL_PRESHUTDOWN) SetEvent(shutdownEvent);
-    else if (code == SERVICE_CONTROL_STOP) SetEvent(stopEvent);
+    else if (code == SERVICE_CONTROL_STOP) {
+        for (auto event : stopEvents) if (event) SetEvent(event);
+    }
     else if (code != SERVICE_CONTROL_INTERROGATE) return ERROR_CALL_NOT_IMPLEMENTED;
     return NO_ERROR;
 }
@@ -42,9 +47,12 @@ void logFailure(const char* message) {
     }
 }
 
-void serveMapping() {
+void serveMapping(size_t index, HANDLE serviceReady) {
+    const auto& exportName = exports[index];
+    const auto stopEvent = stopEvents[index];
+    const auto localBytes = exports.size() == 2 && index == 0 ? 0 : localWritebackBytes;
     RemoteDisk remote(serverAddress, exportName);
-    MappingSession session(remote, shutdownEvent, localWritebackBytes);
+    MappingSession session(remote, shutdownEvent, localBytes);
     LOG >> "connected export=" >> exportName >> " bytes=" >> remote.size();
     const auto name = instance(exportName);
 
@@ -71,7 +79,7 @@ void serveMapping() {
     HANDLE startup[] = {done.value, ready.value};
     HANDLE events[] = {shutdownEvent, done.value, stopEvent};
     if (WaitForMultipleObjects(2, startup, FALSE, INFINITE) == WAIT_OBJECT_0 + 1) {
-        report(SERVICE_RUNNING);
+        SetEvent(serviceReady);
         for (;;) {
             DWORD reason = WaitForMultipleObjects(3, events, FALSE, INFINITE);
             if (reason != WAIT_OBJECT_0 + 2) break;
@@ -79,7 +87,6 @@ void serveMapping() {
             try {
                 LOG >> "stop received; safely ejecting disk=" >> name;
                 unmap(name, GetCurrentProcessId());
-                report(SERVICE_STOP_PENDING);
                 break;
             } catch (const std::exception& e) {
                 logFailure(e.what());
@@ -88,7 +95,6 @@ void serveMapping() {
     }
 
     if (session.shuttingDown()) {
-        report(SERVICE_STOP_PENDING);
         std::exception_ptr finishError;
         try {
             LOG >> "preshutdown received; requesting writeback cleanup export=" >> exportName;
@@ -117,12 +123,10 @@ void serveMapping() {
 }
 
 void WINAPI serviceMain(DWORD, wchar_t**) {
-    Handle stop{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
-    const DWORD stopError = stop.value ? ERROR_SUCCESS : GetLastError();
+    std::array<Handle, 2> stops{Handle{CreateEventW(nullptr, TRUE, FALSE, nullptr)},
+                                Handle{CreateEventW(nullptr, TRUE, FALSE, nullptr)}};
     Handle shutdown{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
-    const DWORD shutdownError = shutdown.value ? ERROR_SUCCESS : GetLastError();
-
-    stopEvent = stop.value;
+    for (size_t i = 0; i < exports.size(); ++i) stopEvents[i] = stops[i].value;
     shutdownEvent = shutdown.value;
     registration = RegisterServiceCtrlHandlerExW(serviceName, control, nullptr);
     if (!registration) {
@@ -132,15 +136,38 @@ void WINAPI serviceMain(DWORD, wchar_t**) {
     }
     report(SERVICE_START_PENDING);
     try {
-        if (!stopEvent) {
-            throwWin32Error(stopError, "create service stop event");
+        Handle ready{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+        Handle done{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+        if (!ready.value || !done.value || !shutdownEvent || !stopEvents[0] ||
+            (exports.size() == 2 && !stopEvents[1]))
+            throw std::runtime_error("create service mapping events");
+
+        std::atomic<size_t> active{exports.size()};
+        std::atomic<bool> failed{false};
+        std::array<std::thread, 2> workers;
+        try {
+            for (size_t i = 0; i < exports.size(); ++i) {
+                workers[i] = std::thread([&, i] {
+                    try {
+                        serveMapping(i, ready.value);
+                    } catch (const std::exception& e) {
+                        failed = true;
+                        logFailure(("mapping failed export=" + exports[i] + " error=" + e.what()).c_str());
+                    }
+                    if (--active == 0) SetEvent(done.value);
+                });
+            }
+        } catch (...) {
+            SetEvent(shutdownEvent);
+            for (auto& worker : workers) if (worker.joinable()) worker.join();
+            throw;
         }
-        if (!shutdownEvent) {
-            throwWin32Error(shutdownError, "create service shutdown event");
-        }
-        serveMapping();
+        HANDLE events[] = {done.value, ready.value};
+        if (WaitForMultipleObjects(2, events, FALSE, INFINITE) == WAIT_OBJECT_0 + 1)
+            report(SERVICE_RUNNING);
+        for (auto& worker : workers) if (worker.joinable()) worker.join();
         LOG >> "service stopped";
-        report(SERVICE_STOPPED);
+        report(SERVICE_STOPPED, failed ? ERROR_GEN_FAILURE : NO_ERROR);
     } catch (const std::exception& e) {
         logFailure(e.what());
         report(SERVICE_STOPPED, ERROR_GEN_FAILURE);
@@ -153,13 +180,12 @@ void initializeClientLog(bool service) {
         logFailure("cannot initialize SharedDiskTest service log file");
 }
 
-int runService(const char* host, const char* port, const char* name, uint64_t writebackBytes) {
+int runService(const char* host, const char* port, std::vector<std::string> names, uint64_t writebackBytes) {
     Winsock init;
     serverAddress = endpoint(host, port);
-    exportName = name;
+    exports = std::move(names);
     localWritebackBytes = writebackBytes;
-    instance(exportName);
-    LOG >> "starting service server=" >> host >> ':' >> port >> " export=" >> name
+    LOG >> "starting service server=" >> host >> ':' >> port >> " exports=" >> exports.size()
         >> " local_writeback_limit_bytes=" >> localWritebackBytes;
     SERVICE_TABLE_ENTRYW table[] = {{const_cast<wchar_t*>(serviceName), serviceMain}, {nullptr, nullptr}};
     if (!StartServiceCtrlDispatcherW(table)) {

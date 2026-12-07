@@ -26,9 +26,9 @@ public:
     VolumeView(std::unique_ptr<VolumeSource> source, const std::wstring& path,
                std::shared_ptr<LRUCache> lruCache,
                std::shared_ptr<RestoreView> restore = {}, std::function<void()> onFirstWrite = {},
-               bool resume = false)
-        : base(std::move(source)), cache(std::move(lruCache)),
-          stem(path), restore(std::move(restore)), onFirstWrite(std::move(onFirstWrite)) {
+               bool resume = false, CacheSourceId baseSource = LRUCache::baseSource)
+        : base(std::move(source), baseSource == LRUCache::gameSource ? BaseVolume::gameSignature : BaseVolume::imageSignature),
+          cache(std::move(lruCache)), stem(path), restore(std::move(restore)), onFirstWrite(std::move(onFirstWrite)), baseSource(baseSource) {
         if (this->restore && !this->restore->ranges.empty() && this->restore->ranges.back().end > size())
             throw std::runtime_error("restore view exceeds exported disk");
         if (resume) resumeOverlay();
@@ -155,4 +155,5 @@ private:
     std::once_flag bindBaseOnce;        // 基础卷在首次请求时关联。
     std::once_flag bindOverlayOnce;     // 临时文件在创建或重开后关联。
     std::exception_ptr bindOverlayError; // 保留部分关联失败，避免重试同一组句柄。
+    const CacheSourceId baseSource; // 共享缓存中的基础卷标识。
 };

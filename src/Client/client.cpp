@@ -3,6 +3,7 @@
 #include "dispatch.hpp"
 #include <charconv>
 #include <limits>
+#include <thread>
 #include <string_view>
 #include <setupapi.h>
 #include <cfgmgr32.h>
@@ -33,7 +34,9 @@ static HANDLE openAdapter() {
     if (!SetupDiGetDeviceInterfaceDetailW(devices, &iface, detail, size, nullptr, nullptr)) {
         throwLastWin32Error("get adapter path");
     }
-    HANDLE adapter = CreateFileW(detail->DevicePath, GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+    // 每块盘通过各自的句柄关联完成端口，两条会话可以同时打开适配器。
+    HANDLE adapter = CreateFileW(detail->DevicePath, GENERIC_READ | GENERIC_WRITE,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                                  OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
     if (adapter == INVALID_HANDLE_VALUE) {
         throwLastWin32Error("open WNBD adapter (admin required)");
@@ -81,8 +84,8 @@ private:
 };
 
 std::string instance(const std::string& view) {
-    if (view.size() != 1 || view[0] < 'A' || view[0] > 'Z') {
-        throw std::runtime_error("expected uppercase source drive letter");
+    if (view != "image" && view != "game" && (view.size() != 1 || view[0] < 'A' || view[0] > 'Z')) {
+        throw std::runtime_error("expected image, game, or uppercase source drive letter");
     }
     return "MiniWnbd-" + view;
 }
@@ -191,6 +194,21 @@ static uint64_t parseLocalWritebackBytes(std::string_view value) {
     return mib * bytesPerMiB;
 }
 
+static bool mapExport(const sockaddr_in& server, const std::string& exportName, uint64_t localBytes) {
+    try {
+        RemoteDisk remote(server, exportName);
+        LOG >> "connected export=" >> exportName >> " bytes=" >> remote.size();
+        MappingSession session(remote, nullptr, localBytes);
+        runMapping(session, instance(exportName));
+        remote.request(nbd::disconnect, 0, nullptr, 0);
+        LOG >> "disconnected export=" >> exportName;
+        return true;
+    } catch (const std::exception& e) {
+        LOG.error() >> "mapping failed export=" >> exportName >> " error=" >> e.what();
+        return false;
+    }
+}
+
 int main(int argc, char** argv) {
     const std::string_view command = argc > 1 ? argv[1] : "";
     const bool service = command == "service";
@@ -201,25 +219,28 @@ int main(int argc, char** argv) {
             unmap(name);
             return 0;
         }
-        const bool withLimit = argc == 7 && std::string_view(argv[5]) == "--local-writeback-mib";
-        if ((command != "map" && !service) || (argc != 5 && !withLimit)) {
+        const bool dual = argc >= 6 && std::string_view(argv[4]) == "image" && std::string_view(argv[5]) == "game";
+        const int required = dual ? 6 : 5;
+        const bool withLimit = argc == required + 2 && std::string_view(argv[required]) == "--local-writeback-mib";
+        if ((command != "map" && !service) || (argc != required && !withLimit)) {
             throw std::runtime_error(
-                "usage: mini-client map|service <ipv4> <port> <export> [--local-writeback-mib N]   OR   mini-client unmap <export>");
+                "usage: mini-client map|service <ipv4> <port> (<export> | image game) [--local-writeback-mib N]"
+                "   OR   mini-client unmap <export>");
         }
-        const uint64_t localWritebackBytes = withLimit ? parseLocalWritebackBytes(argv[6]) : 0;
-        if (service) return runService(argv[2], argv[3], argv[4], localWritebackBytes);
+        const uint64_t localBytes = withLimit ? parseLocalWritebackBytes(argv[required + 1]) : 0;
+        std::vector<std::string> exports{argv[4]};
+        if (dual) exports.emplace_back(argv[5]);
+        instance(exports.front());
+        if (service) return runService(argv[2], argv[3], std::move(exports), localBytes);
 
-        auto name = instance(argv[4]);
         Winsock runtime;
-        LOG >> "connecting server=" >> argv[2] >> ':' >> argv[3] >> " export=" >> argv[4]
-            >> " local_writeback_limit_bytes=" >> localWritebackBytes;
-        RemoteDisk remote(endpoint(argv[2], argv[3]), argv[4]);
-        LOG >> "connected export=" >> argv[4] >> " bytes=" >> remote.size();
-        MappingSession session(remote, nullptr, localWritebackBytes);
-        runMapping(session, name);
-        remote.request(nbd::disconnect, 0, nullptr, 0);
-        LOG >> "disconnected export=" >> argv[4];
-        return 0;
+        const auto server = endpoint(argv[2], argv[3]);
+        if (!dual) return mapExport(server, exports.front(), localBytes) ? 0 : 1;
+        bool gameOk = false;
+        std::thread game([&] { gameOk = mapExport(server, exports[1], localBytes); });
+        const bool imageOk = mapExport(server, exports.front(), 0);
+        game.join();
+        return imageOk && gameOk ? 0 : 1;
     } catch (const std::exception& e) {
         LOG.error() >> e.what();
         return 1;

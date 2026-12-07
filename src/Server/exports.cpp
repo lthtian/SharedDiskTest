@@ -5,10 +5,12 @@ namespace fs = std::filesystem;
 static constexpr logging::Module LOG{"Server.Export"};
 
 Exports::Exports(std::string name, std::wstring writebackDirectory, OpenSourceFunc sourceFactory,
-                 size_t cacheCapacity)
-    : volumeName(std::move(name)), byteSize(BaseVolume(sourceFactory()).size()),
+                 size_t cacheCapacity, std::string exportName, bool gameVolume, std::shared_ptr<LRUCache> sharedCache)
+    : volumeName(std::move(name)), exportName(exportName.empty() ? volumeName : std::move(exportName)),
+      gameVolume(gameVolume), byteSize(BaseVolume(sourceFactory()).size()),
       directory(std::move(writebackDirectory)), openSource(std::move(sourceFactory)),
-      catalog(directory), cache(std::make_shared<LRUCache>(cacheCapacity)) {
+      catalog(directory), cache(sharedCache ? std::move(sharedCache) : std::make_shared<LRUCache>(cacheCapacity)) {
+    if (gameVolume) return;
     const auto config = catalog.loadForServer(volumeName);
     superIp = config.superIp;
     loadPoint(config, config.currentPointId);
@@ -48,7 +50,7 @@ bool Exports::tryReserveConnection() {
 std::shared_ptr<VolumeView> Exports::attach(const std::string& name, const std::string& peer,
                                             const std::shared_ptr<void>& owner) {
     std::lock_guard<std::mutex> guard(mutex);
-    if (name != volumeName) return {};
+    if (name != exportName) return {};
     for (auto it = views.begin(); it != views.end();) {
         if (it->second.owner.expired() && it->second.ordinaryView.expired()) it = views.erase(it);
         else ++it;
@@ -62,7 +64,7 @@ std::shared_ptr<VolumeView> Exports::attach(const std::string& name, const std::
 }
 
 std::shared_ptr<VolumeView> Exports::openView(const std::string& peer) {
-    const auto config = catalog.load(volumeName);
+    const auto config = gameVolume ? RestoreConfig{} : catalog.load(volumeName);
     auto point = config.currentPointId;
     const auto stem = (fs::path(directory) / (peer + "_" + volumeName)).wstring();
     const bool super = isSuper(peer);
@@ -81,7 +83,8 @@ std::shared_ptr<VolumeView> Exports::openView(const std::string& peer) {
     }
     auto restore = loadPoint(config, point);
     auto view = std::make_shared<VolumeView>(openSource(), stem, cache,
-                                             std::move(restore), std::move(onFirstWrite), resume);
+                                             std::move(restore), std::move(onFirstWrite), resume,
+                                             gameVolume ? LRUCache::gameSource : LRUCache::baseSource);
     LOG >> "mount ip=" >> peer >> " role=" >> (super ? "super" : "ordinary") >> " point=" >> point;
     return view;
 }

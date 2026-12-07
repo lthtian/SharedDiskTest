@@ -42,8 +42,8 @@ ExportOption parseExport(uint32_t option, const Bytes& body) {
 class NbdSession : public std::enable_shared_from_this<NbdSession> {
 public:
     NbdSession(std::shared_ptr<NetworkConnection> connection, std::shared_ptr<Exports> exports,
-               DiskPort& disk, ServerStats& stats)
-        : connection(std::move(connection)), exports(std::move(exports)), disk(disk), stats(stats),
+               std::shared_ptr<Exports> game, DiskPort& disk, ServerStats& stats)
+        : connection(std::move(connection)), image(std::move(exports)), game(std::move(game)), disk(disk), stats(stats),
           port(ntohs(this->connection->peer().sin_port)), summary(name, &peer, port) {
         char address[INET_ADDRSTRLEN]{};
         if (!inet_ntop(AF_INET, &this->connection->peer().sin_addr, address, sizeof(address)))
@@ -52,11 +52,11 @@ public:
     }
 
     ~NbdSession() {
-        if (reserved) exports->releaseConnection();
+        if (reserved) image->releaseConnection();
     }
 
     void start() {
-        reserved = exports->tryReserveConnection();
+        reserved = image->tryReserveConnection();
         if (!reserved) { connection->close(); return; }
         const auto self = shared_from_this();
         connection->onClose([self] { self->disconnected(); });
@@ -104,13 +104,18 @@ private:
         if (option == nbd::abortOption) { optionResult(option, 1, true); return; }
         if (option != nbd::exportName && option != nbd::go) { optionResult(option, 0x80000001u); return; }
         const auto selected = parseExport(option, body);
+        auto target = selected.name == image->name() ? image : game;
+        if (!target || target->name() != selected.name) {
+            attached(option, selected, {}, {});
+            return;
+        }
         const auto self = shared_from_this();
         // 打开源卷和回写文件可能阻塞；挂盘期间其他连接仍可收发。
-        disk.runBlocking([self, option, selected] {
+        disk.runBlocking([self, option, selected, target] {
             try {
-                auto view = self->exports->attach(selected.name, self->peer, self);
-                self->connection->post([self, option, selected, view] {
-                    if (!self->closed) self->attached(option, selected, view);
+                auto view = target->attach(selected.name, self->peer, self);
+                self->connection->post([self, option, selected, view, target] {
+                    if (!self->closed) self->attached(option, selected, view, target);
                 });
             } catch (const std::exception& e) {
                 LOG.error() >> "attach failed ip=" >> self->peer >> " error=" >> e.what();
@@ -119,15 +124,17 @@ private:
         });
     }
 
-    void attached(uint32_t option, const ExportOption& selected, const std::shared_ptr<VolumeView>& result) {
+    void attached(uint32_t option, const ExportOption& selected, const std::shared_ptr<VolumeView>& result,
+                  const std::shared_ptr<Exports>& target) {
         if (!result) {
-            const bool busy = exports->name() == selected.name;
+            const bool busy = static_cast<bool>(target);
             LOG.error() >> "attach refused ip=" >> peer >> " export=" >> selected.name
                         >> " reason=" >> (busy ? "busy" : "unknown export");
             if (option == nbd::exportName) connection->close();
             else optionResult(option, busy ? 0x80000002u : 0x80000006u);
             return;
         }
+        exports = target;
         name = selected.name;
         statsId = stats.attach(peer, port, name);
         view = result;
@@ -340,7 +347,9 @@ private:
 
     static constexpr unsigned maxInFlight = 8;                // 每连接含待发送回复的请求上限。
     std::shared_ptr<NetworkConnection> connection;             // 传输层连接与串行网络回调。
-    std::shared_ptr<Exports> exports;                         // 导出卷及不同 IP 的回写视图。
+    std::shared_ptr<Exports> image;                           // 镜像卷及全局连接名额。
+    std::shared_ptr<Exports> game;                            // 可选的游戏卷。
+    std::shared_ptr<Exports> exports;                         // 握手选定的导出卷。
     DiskPort& disk;                                           // 整个服务端共用的磁盘端口。
     ServerStats& stats;                                       // 服务端共享的查询接口。
     uint64_t statsId = 0;                                     // 握手通过后分配的会话编号。
@@ -364,20 +373,22 @@ private:
 // ============================================================================
 
 struct NbdServer::State {
-    State(Socket listener, std::shared_ptr<Exports> volumeExports) : exports(std::move(volumeExports)) {
+    State(Socket listener, std::shared_ptr<Exports> volumeExports, std::shared_ptr<Exports> gameExports)
+        : exports(std::move(volumeExports)), game(std::move(gameExports)) {
         network.start(std::move(listener), [this](std::shared_ptr<NetworkConnection> connection) {
-            std::make_shared<NbdSession>(std::move(connection), exports, disk, stats)->start();
+            std::make_shared<NbdSession>(std::move(connection), exports, game, disk, stats)->start();
         });
     }
     ~State() { network.stop(); }
     const std::shared_ptr<Exports> exports; // 接受挂盘请求并提供共享缓存占用。
+    const std::shared_ptr<Exports> game; // 游戏盘导出。
     ServerStats stats;   // 最后析构，覆盖所有断线回调。
     NetworkPort network; // 先停止连接。端口对象一直存活到磁盘回调全部收回。
     DiskPort disk;       // 析构时收完已提交的任务。
 };
 
-NbdServer::NbdServer(Socket listener, std::shared_ptr<Exports> exports)
-    : state(std::make_unique<State>(std::move(listener), std::move(exports))) {}
+NbdServer::NbdServer(Socket listener, std::shared_ptr<Exports> exports, std::shared_ptr<Exports> game)
+    : state(std::make_unique<State>(std::move(listener), std::move(exports), std::move(game))) {}
 NbdServer::~NbdServer() = default;
 ServerStatsSnapshot NbdServer::statistics() const {
     auto snapshot = state->stats.snapshot();

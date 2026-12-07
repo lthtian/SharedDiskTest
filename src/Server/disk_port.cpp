@@ -314,7 +314,7 @@ private:
             readFile = view->restore->files.at(pointId).value;
             return true;
         }
-        readSource = LRUCache::baseSource;
+        readSource = view->baseSource;
         readFile = view->base.backing().overlappedHandle();
         if (offset < BaseVolume::partitionOffset) end = std::min(end, BaseVolume::partitionOffset);
         else sourceOffset -= BaseVolume::partitionOffset;
@@ -336,7 +336,7 @@ private:
                 file(false, view->data.value, offset, output, length, &VolumeIo::readNext);
                 return;
             }
-            if (readSource == LRUCache::baseSource && offset < BaseVolume::partitionOffset) {
+            if (readSource == view->baseSource && offset < BaseVolume::partitionOffset) {
                 view->base.readHeader(offset, output, length);
                 request.io.headerBytes += length;
                 LOG.trace() >> "READ " >> request >> " source=synthetic_header offset=" >> offset >> " bytes=" >> length;
@@ -347,7 +347,7 @@ private:
             readLength = static_cast<DWORD>(span.length());
             position += readLength;
             const char* sourceName = "base";
-            if (readSource == LRUCache::baseSource) {
+            if (readSource == view->baseSource) {
                 request.io.baseBytes += readLength;
             } else {
                 request.io.restoreBytes += readLength;
@@ -366,7 +366,7 @@ private:
     }
 
     void readCacheMiss(uint8_t* output) {
-        if (readSource != LRUCache::baseSource) {
+        if (readSource != view->baseSource) {
             file(false, readFile, sourceOffset, output, readLength, &VolumeIo::cacheRead);
             return;
         }
