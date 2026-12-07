@@ -30,6 +30,7 @@ export type Command = { instance: string } & (
 )
 export type Result<T> = { ok: true; value: T } | { ok: false; message: string }
 export interface ConsoleApi {
+  minimize(): Promise<Result<void>>
   snapshot(): Promise<Result<Snapshot>>
   command(command: Command): Promise<Result<string>>
   start(settings: LaunchSettings): Promise<Result<string>>

@@ -58,9 +58,11 @@ b, strong { font-weight: 600; }
 .brand { display: flex; align-items: center; gap: 9px; white-space: nowrap; }
 html:not([data-window-preview]) .toolbar { -webkit-app-region: drag; user-select: none; }
 .window-actions { display: flex; align-items: stretch; -webkit-app-region: no-drag; }
-.exit-console { display: inline-flex; align-items: center; gap: 5px; color: #d8e4dc; padding: 0 10px; margin-left: 5px; }
+.window-button { display: grid; place-items: center; width: 35px; color: #d8e4dc; }
+.window-button:focus-visible { outline-offset: -4px; }
+.minimize-console { margin-left: 5px; }
+.minimize-console:hover, .minimize-console:focus-visible { background: #263d35; color: white; }
 .exit-console:hover, .exit-console:focus-visible { background: #763e3a; color: white; }
-.exit-console:focus-visible { outline-offset: -4px; }
 .brand-icon { display: inline-flex; align-items: center; color: #a0e2b5; }
 .brand strong { font-size: 15px; letter-spacing: -.65px; }
 .brand-caption { color: #b9cdc0; font-size: 12px; }
@@ -7595,6 +7597,9 @@ function previewApi() {
     queued: sum("queued")
   };
   return {
+    async minimize() {
+      return { ok: true, value: void 0 };
+    },
     async snapshot() {
       if (!running) return { ok: false, message: "本机服务端尚未启动" };
       const capacityBytes = settings.cacheMiB * 1024 ** 2;
@@ -7763,6 +7768,7 @@ const icons = {
     /* @__PURE__ */ jsxRuntimeExports.jsx("circle", { cx: "19", cy: "17", r: "2" })
   ] }),
   check: /* @__PURE__ */ jsxRuntimeExports.jsx("path", { d: "m5 12 4 4L19 6" }),
+  minimize: /* @__PURE__ */ jsxRuntimeExports.jsx("path", { d: "M5 12h14" }),
   close: /* @__PURE__ */ jsxRuntimeExports.jsx("path", { d: "m6 6 12 12M6 18 18 6" })
 };
 const pages = [
@@ -8602,13 +8608,14 @@ function App() {
           },
           item.id
         )) }),
-        /* @__PURE__ */ jsxRuntimeExports.jsxs("button", { type: "button", className: "exit-console", title: "退出控制台", onClick: () => {
+        /* @__PURE__ */ jsxRuntimeExports.jsx("button", { type: "button", className: "window-button minimize-console", title: "最小化", "aria-label": "最小化", onClick: () => {
+          if (preview) setPreviewClosed(true);
+          else void api?.minimize();
+        }, children: /* @__PURE__ */ jsxRuntimeExports.jsx(Icon, { name: "minimize", size: 15 }) }),
+        /* @__PURE__ */ jsxRuntimeExports.jsx("button", { type: "button", className: "window-button exit-console", title: "关闭控制台", "aria-label": "关闭控制台", onClick: () => {
           if (preview) setPreviewClosed(true);
           else window.close();
-        }, children: [
-          /* @__PURE__ */ jsxRuntimeExports.jsx(Icon, { name: "close", size: 15 }),
-          "退出"
-        ] })
+        }, children: /* @__PURE__ */ jsxRuntimeExports.jsx(Icon, { name: "close", size: 15 }) })
       ] })
     ] }),
     /* @__PURE__ */ jsxRuntimeExports.jsxs("main", { className: `workspace workspace--${data ? page : "start"}`, "aria-labelledby": `nav-${page}`, ref: workspace, children: [

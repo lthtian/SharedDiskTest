@@ -50,9 +50,11 @@ b, strong { font-weight: 600; }
 .brand { display: flex; align-items: center; gap: 9px; white-space: nowrap; }
 html:not([data-window-preview]) .toolbar { -webkit-app-region: drag; user-select: none; }
 .window-actions { display: flex; align-items: stretch; -webkit-app-region: no-drag; }
-.exit-console { display: inline-flex; align-items: center; gap: 5px; color: #d8e4dc; padding: 0 10px; margin-left: 5px; }
+.window-button { display: grid; place-items: center; width: 35px; color: #d8e4dc; }
+.window-button:focus-visible { outline-offset: -4px; }
+.minimize-console { margin-left: 5px; }
+.minimize-console:hover, .minimize-console:focus-visible { background: #263d35; color: white; }
 .exit-console:hover, .exit-console:focus-visible { background: #763e3a; color: white; }
-.exit-console:focus-visible { outline-offset: -4px; }
 .brand-icon { display: inline-flex; align-items: center; color: #a0e2b5; }
 .brand strong { font-size: 15px; letter-spacing: -.65px; }
 .brand-caption { color: #b9cdc0; font-size: 12px; }

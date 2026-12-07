@@ -33,6 +33,7 @@ function openConsole() {
   handle('console:snapshot', getSnapshot)
   handle<LaunchSettings>('console:start', startServer)
   handle<Command>('console:command', runCommand)
+  handle('console:minimize', async () => window.minimize())
   return window.loadURL(pageUrl)
 }
 

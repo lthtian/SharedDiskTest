@@ -79,6 +79,7 @@ export function previewApi(): ConsoleApi {
   const server = { ...serverInfo, readRate: sum('readRate'), writeRate: sum('writeRate'), readIops: sum('readIops'),
     writeIops: sum('writeIops'), inFlight: sum('inFlight'), queued: sum('queued') }
   return {
+    async minimize() { return { ok: true, value: undefined } },
     async snapshot() {
       if (!running) return { ok: false, message: '本机服务端尚未启动' }
       const capacityBytes = settings.cacheMiB * 1024 ** 2

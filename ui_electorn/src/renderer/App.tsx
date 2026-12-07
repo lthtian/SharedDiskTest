@@ -22,6 +22,7 @@ const icons = {
   plus: <path d="M12 5v14M5 12h14" />,
   branch: <><path d="M6 4v8a5 5 0 0 0 5 5h6" /><circle cx="19" cy="17" r="2" /></>,
   check: <path d="m5 12 4 4L19 6" />,
+  minimize: <path d="M5 12h14" />,
   close: <path d="m6 6 12 12M6 18 18 6" />,
 };
 
@@ -639,10 +640,14 @@ export default function App() {
                 onClick={() => openPage(item.id)}><Icon name={item.icon} size={16} />{item.label}</button>
             ))}
           </nav>
-          <button type="button" className="exit-console" title="退出控制台" onClick={() => {
+          <button type="button" className="window-button minimize-console" title="最小化" aria-label="最小化" onClick={() => {
+            if (preview) setPreviewClosed(true);
+            else void api?.minimize();
+          }}><Icon name="minimize" size={15} /></button>
+          <button type="button" className="window-button exit-console" title="关闭控制台" aria-label="关闭控制台" onClick={() => {
             if (preview) setPreviewClosed(true);
             else window.close();
-          }}><Icon name="close" size={15} />退出</button>
+          }}><Icon name="close" size={15} /></button>
         </div>
       </header>
       <main className={`workspace workspace--${data ? page : "start"}`} aria-labelledby={`nav-${page}`} ref={workspace}>
