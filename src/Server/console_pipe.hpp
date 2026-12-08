@@ -2,6 +2,7 @@
 #include "server_stats.hpp"
 #include <functional>
 #include <thread>
+#include "game_update.hpp"
 
 using SnapshotFunc = std::function<ServerStatsSnapshot()>;
 
@@ -26,3 +27,19 @@ private:
     Handle stop;                 // 取消管道等待与在途传输。
     std::thread worker;          // 管理连接独立于磁盘和网络 IOCP。
 };
+
+class GameUpdatePipe {
+public:
+    GameUpdatePipe(std::wstring name, GameUpdateCb update);
+    ~GameUpdatePipe();
+
+private:
+    void serve();
+    GameUpdateCb update; // 执行一次游戏更新并返回结果。
+    Handle stop;         // 唤醒管道等待并通知当前任务结束。
+    Handle pipe;         // 本地管理管道句柄。
+    std::thread worker;  // 串行执行游戏更新的后台线程。
+};
+
+std::wstring gameUpdatePipeName(const std::wstring& ip, unsigned port);
+std::string submitGameUpdate(const std::wstring& pipe, const std::string& app);

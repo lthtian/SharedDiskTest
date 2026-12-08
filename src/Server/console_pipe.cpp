@@ -1,6 +1,7 @@
 #include "console_pipe.hpp"
 #include <sddl.h>
 #include <sstream>
+#include <winrt/base.h>
 #pragma comment(lib, "advapi32.lib")
 
 namespace {
@@ -14,7 +15,7 @@ std::wstring sidText(PSID user) {
 }
 
 // 只向启动服务的用户开放读取，不要求控制台提升权限。
-HANDLE openPipe(const std::wstring& name) {
+HANDLE openPipe(const std::wstring& name, DWORD mode = PIPE_TYPE_BYTE | PIPE_READMODE_BYTE) {
     HANDLE token = nullptr;
     if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) throwLastWin32Error("open console token");
     Handle tokenHandle{token};
@@ -37,7 +38,7 @@ HANDLE openPipe(const std::wstring& name) {
     std::unique_ptr<void, decltype(&LocalFree)> descriptorOwner(descriptor, LocalFree);
     SECURITY_ATTRIBUTES access{sizeof(SECURITY_ATTRIBUTES), descriptor, FALSE};
     return CreateNamedPipeW(name.c_str(), PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED,
-        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 65536, 64, 0, &access);
+        mode | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 65536, 64, 0, &access);
 }
 
 bool completed(HANDLE pipe, OVERLAPPED& io, BOOL immediate, HANDLE stop, DWORD timeout) {
@@ -141,4 +142,82 @@ void ConsoleSnapshotPipe::serve() {
         }
         DisconnectNamedPipe(pipe.value);
     }
+}
+
+std::wstring gameUpdatePipeName(const std::wstring& ip, unsigned port) {
+    return L"\\\\.\\pipe\\SharedDiskTest.Update." + ip + L"." + std::to_wstring(port);
+}
+
+GameUpdatePipe::GameUpdatePipe(std::wstring name, GameUpdateCb update)
+    : update(std::move(update)), stop(CreateEventW(nullptr, TRUE, FALSE, nullptr)),
+      pipe(openPipe(name, PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE)) {
+    if (!stop.value || pipe.value == INVALID_HANDLE_VALUE) throwLastWin32Error("open game update pipe");
+    worker = std::thread([this] {
+        try {
+            winrt::init_apartment();
+            serve();
+            winrt::uninit_apartment();
+        } catch (const std::exception& e) {
+            LOG.error() >> e.what();
+        }
+    });
+}
+
+GameUpdatePipe::~GameUpdatePipe() {
+    SetEvent(stop.value);
+    worker.join();
+}
+
+void GameUpdatePipe::serve() {
+    Handle event{CreateEventW(nullptr, TRUE, FALSE, nullptr)};
+    if (!event.value) throwLastWin32Error("create update pipe event");
+    while (WaitForSingleObject(stop.value, 0) == WAIT_TIMEOUT) {
+        OVERLAPPED io{};
+        io.hEvent = event.value;
+        ResetEvent(event.value);
+        BOOL connected = ConnectNamedPipe(pipe.value, &io);
+        if (!connected && GetLastError() == ERROR_PIPE_CONNECTED) connected = TRUE;
+        if (completed(pipe.value, io, connected, stop.value, INFINITE)) {
+            char app[65]{};
+            DWORD bytes{};
+            ResetEvent(event.value);
+            const BOOL received = ReadFile(pipe.value, app, sizeof(app), nullptr, &io);
+            if (completed(pipe.value, io, received, stop.value, 3000) &&
+                GetOverlappedResult(pipe.value, &io, &bytes, FALSE) && bytes > 0 && bytes < sizeof(app)) {
+                std::string response;
+                try { response = update(std::string(app, bytes), stop.value); }
+                catch (const winrt::hresult_error& e) { response = "ERROR " + winrt::to_string(e.message()); }
+                catch (const std::exception& e) { response = std::string("ERROR ") + e.what(); }
+                LOG >> response;
+                response += '\n';
+                ResetEvent(event.value);
+                const BOOL sent = WriteFile(pipe.value, response.data(), static_cast<DWORD>(response.size()), &bytes, &io);
+                if (completed(pipe.value, io, sent, stop.value, 3000)) {
+                    ResetEvent(event.value);
+                    const BOOL ack = ReadFile(pipe.value, app, 1, &bytes, &io);
+                    completed(pipe.value, io, ack, stop.value, 3000);
+                }
+            }
+        }
+        DisconnectNamedPipe(pipe.value);
+    }
+}
+
+std::string submitGameUpdate(const std::wstring& name, const std::string& app) {
+    game::validateId(app);
+    Handle pipe{CreateFileW(name.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                            OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr)};
+    if (pipe.value == INVALID_HANDLE_VALUE) throwLastWin32Error("connect to running game updater");
+    DWORD bytes{};
+    if (!WriteFile(pipe.value, app.data(), static_cast<DWORD>(app.size()), &bytes, nullptr) || bytes != app.size())
+        throwLastWin32Error("submit game update");
+    std::string response;
+    char buffer[512];
+    do {
+        if (!ReadFile(pipe.value, buffer, sizeof(buffer), &bytes, nullptr) || !bytes)
+            throwLastWin32Error("read game update result");
+        response.append(buffer, bytes);
+        if (response.size() > 65536) throw std::runtime_error("oversized game update response");
+    } while (response.back() != '\n');
+    return response;
 }

@@ -20,9 +20,14 @@ size_t LRUCache::usedBytes() const {
     return used;
 }
 
-CacheReadSpan LRUCache::read(CacheSourceId source, uint64_t offset, uint8_t* output, size_t length) {
+CacheReadSpan LRUCache::read(CacheSourceId source, uint64_t offset, uint8_t* output, size_t length,
+                             uint64_t* generation) {
     if (!length || !capacity) return {length, false};
     std::lock_guard<std::mutex> guard(mutex);
+    if (source == gameSource) {
+        if (generation) *generation = gameGeneration;
+        if (updatingGame) return {length, false};
+    }
     const auto entry = findRange(source, offset);
     if (!contains(entry, source, offset)) return {gapLength(entry, source, offset, length), false};
 
@@ -34,9 +39,11 @@ CacheReadSpan LRUCache::read(CacheSourceId source, uint64_t offset, uint8_t* out
     return {count, true};
 }
 
-void LRUCache::store(CacheSourceId source, uint64_t offset, const uint8_t* input, size_t length) noexcept {
+void LRUCache::store(CacheSourceId source, uint64_t offset, const uint8_t* input, size_t length,
+                     uint64_t generation) noexcept {
     if (!length || !capacity) return;
     std::lock_guard<std::mutex> guard(mutex);
+    if (source == gameSource && (updatingGame || generation != gameGeneration)) return;
     if (length > capacity) {
         invalidate(source, offset, length);
         return;
@@ -58,6 +65,13 @@ void LRUCache::store(CacheSourceId source, uint64_t offset, const uint8_t* input
 void LRUCache::clear(CacheSourceId source) {
     std::lock_guard<std::mutex> guard(mutex);
     clearSource(source);
+}
+
+void LRUCache::setGameUpdate(bool updating) {
+    std::lock_guard<std::mutex> guard(mutex);
+    ++gameGeneration;
+    updatingGame = updating;
+    clearSource(gameSource);
 }
 
 CacheIndex::iterator LRUCache::findRange(CacheSourceId source, uint64_t offset) {

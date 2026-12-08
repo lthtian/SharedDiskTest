@@ -8,6 +8,10 @@
   <ItemGroup>
     <ClInclude Include="lru_cache.h" />
     <ClCompile Include="exports.cpp" />
+    <ClCompile Include="game_update.cpp" />
+    <ClInclude Include="game_update.hpp" />
+    <ClCompile Include="..\Common\game_release.cpp"><Filter>Common</Filter></ClCompile>
+    <ClInclude Include="..\Common\game_release.hpp"><Filter>Common</Filter></ClInclude>
     <ClCompile Include="server_stats.cpp" />
     <ClInclude Include="server_stats.hpp" />
     <ClInclude Include="..\Common\client_report.hpp"><Filter>Common</Filter></ClInclude>

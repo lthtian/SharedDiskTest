@@ -147,24 +147,44 @@ int wmain(int argc, wchar_t** argv) {
             manageRestorePoints(argc, argv);
             return 0;
         }
+        if (argc >= 2 && std::wstring_view(argv[1]) == L"update") {
+            if (argc != 3 && argc != 5) throw std::runtime_error("usage: mini-server update <id> [server-ip port]");
+            Winsock winsock;
+            const std::wstring ip = argc == 5 ? argv[3] : L"192.168.234.1";
+            const auto addr = endpoint(logging::utf8(ip).c_str(), argc == 5 ? logging::utf8(argv[4]).c_str() : "11809");
+            const auto response = submitGameUpdate(gameUpdatePipeName(ip, ntohs(addr.sin_port)), logging::utf8(argv[2]));
+            std::cout << response;
+            return response.compare(0, 3, "OK ") != 0;
+        }
         const char* usage = "usage: mini-server <bind-ipv4> <port> (--image F: --game G: | --source F:) "
-                            "--writeback D: [--cache-mib N]";
+                            "--writeback D: [--cache-mib N] [--center IPv4 port]";
         if (argc < 7) throw std::runtime_error(usage);
         const std::wstring_view mode = argv[3];
         const bool dual = mode == L"--image";
         const int writebackOption = dual ? 7 : 5;
         const int required = writebackOption + 2;
-        const bool withCacheSize = argc == required + 2 && std::wstring_view(argv[required]) == L"--cache-mib";
-        if ((argc != required && !withCacheSize) || (mode != L"--source" && !dual) ||
+        if (argc < required || (mode != L"--source" && !dual) ||
             (dual && std::wstring_view(argv[5]) != L"--game") ||
             std::wstring_view(argv[writebackOption]) != L"--writeback")
             throw std::runtime_error(usage);
         const auto writeback = argv[writebackOption + 1];
-        const size_t cacheBytes = withCacheSize ? parseCacheBytes(logging::utf8(argv[required + 1])) : LRUCache::defaultCapacity;
+        size_t cacheBytes = LRUCache::defaultCapacity;
+        std::optional<sockaddr_in> center;
+        Winsock runtime;
+        for (int i = required; i < argc;) {
+            const std::wstring_view option = argv[i++];
+            if (option == L"--cache-mib" && i < argc) {
+                cacheBytes = parseCacheBytes(logging::utf8(argv[i++]));
+            } else if (dual && option == L"--center" && i + 1 < argc && !center) {
+                center = endpoint(logging::utf8(argv[i]).c_str(), logging::utf8(argv[i + 1]).c_str());
+                i += 2;
+            } else {
+                throw std::runtime_error(usage);
+            }
+        }
         if (dual && _wcsicmp(volumeId(driveName(argv[4])).c_str(), volumeId(driveName(argv[6])).c_str()) == 0)
             throw std::runtime_error("image and game must use distinct volumes");
 
-        Winsock runtime;
         const std::wstring ip(argv[1]), port(argv[2]);
         const auto address = endpoint(logging::utf8(ip).c_str(), logging::utf8(port).c_str());
         Socket listener(WSASocketW(AF_INET, SOCK_STREAM, IPPROTO_TCP, nullptr, 0, WSA_FLAG_OVERLAPPED));
@@ -180,6 +200,16 @@ int wmain(int argc, wchar_t** argv) {
         const auto exports = openExport(argv[4], writeback, cacheBytes, cache, dual ? "image" : "");
         const auto game = dual ? openExport(argv[6], writeback, cacheBytes, cache, "game", true) : nullptr;
         NbdServer server(std::move(listener), exports, game);
+        std::optional<GameUpdatePipe> updater;
+        if (center) {
+            const auto drive = driveName(argv[6]);
+            const auto id = volumeId(drive);
+            // 卷标识的格式是 \\?\Volume{GUID}\，目录只使用 Volume{GUID}。
+            const auto state = ::game::fs::path(imageDirectory(writeback)) / L"game_updates" /
+                               id.substr(4, id.size() - 5);
+            updater.emplace(gameUpdatePipeName(ip, ntohs(address.sin_port)),
+                makeGameUpdater(*center, drive + L"\\", state, cache));
+        }
         const auto eventName = stopEventName(std::to_wstring(GetCurrentProcessId()), std::to_wstring(server.statistics().startedAtMs));
         stopEvent.value = CreateEventW(nullptr, TRUE, FALSE, eventName.c_str());
         if (!stopEvent.value) throwLastWin32Error("create shutdown event");

@@ -50,7 +50,25 @@ Driver 项目使用 x64 WDK 内核头文件和库，默认从 Windows Kits 10 �
 mini-client.exe map 192.168.234.1 11809 image game
 ```
 
-双盘启动时，`--local-writeback-mib` 应用于游戏盘，镜像盘将写入转发到服务端，以便超管建点。`set-super-ip` 和 `points` 管理镜像盘。
+双盘启动时，`--local-writeback-mib` 指定游戏盘的本地回写额度，`--image-local-writeback-mib` 指定镜像盘的额度，单位均为 MiB，省略时默认为 0。普通客户机可在 `map` 或 `service` 命令末尾追加 `--image-local-writeback-mib 128 --local-writeback-mib 64`。超管建点时把镜像盘额度保持为 0，让镜像盘的修改发往服务端。`set-super-ip` 和 `points` 管理镜像盘。
+
+## 游戏盘文件更新
+
+中心的软件源目录为 `D:\ksource_test`，发布库单独存放在 `D:\ksource_test_published`。首次发布某个软件时，输入必须是源目录下的直接子目录，中心将它的名称登记为游戏卷上的目标目录。后续版本可以从其他解压目录发布，并沿用已登记的目标。先构建解决方案中的 Center 和 Server 项目。
+
+```powershell
+.\out\x64\Release\mini-center.exe serve 192.168.234.1 11810
+.\out\x64\Release\mini-center.exe publish pvz-hybrid 0.32.1 --from "D:\ksource_test\植物大战僵尸杂交版"
+```
+
+在管理员终端启动双盘服务端。更新时根据中心登记的目录名计算目标路径。
+
+```powershell
+.\out\x64\Release\mini-server.exe 192.168.234.1 11809 --image F: --game G: --writeback D: --center 192.168.234.1 11810
+.\out\x64\Release\mini-server.exe update pvz-hybrid
+```
+
+更新命令在另一个本地终端运行，等待常驻进程返回结果。服务端监听地址或端口有变化时，追加 `update <软件ID> <服务端IPv4> <端口>` 对应的两个参数。中心可继续运行，后续发布新版时换版本号和源目录。目标目录为 `G:\植物大战僵尸杂交版`，任务和已应用清单保存在回写盘的 `kimage_test\game_updates` 中。失败后重发同一更新命令会继续处理原目标版本。
 
 ## 第一阶段运行方式
 

@@ -45,12 +45,15 @@ public:
     explicit LRUCache(size_t capacity = defaultCapacity);
     size_t usedBytes() const;
 
-    CacheReadSpan read(CacheSourceId source, uint64_t offset, uint8_t* output, size_t length);
+    CacheReadSpan read(CacheSourceId source, uint64_t offset, uint8_t* output, size_t length,
+                       uint64_t* generation = nullptr);
 
     // 调用方提交从共享来源成功读取的区间。缓存分配失败时仍以磁盘为准。
-    void store(CacheSourceId source, uint64_t offset, const uint8_t* input, size_t length) noexcept;
+    void store(CacheSourceId source, uint64_t offset, const uint8_t* input, size_t length,
+               uint64_t generation = 0) noexcept;
 
     void clear(CacheSourceId source);
+    void setGameUpdate(bool updating);
 
 private:
     static constexpr size_t mergeLimit = 1024 * 1024;
@@ -76,4 +79,6 @@ private:
     mutable std::mutex mutex; // 保护区间索引、数据及全局访问顺序。
     CacheNodeList list;    // 链首最近使用，链尾最先淘汰。
     CacheIndex index;      // 按来源和区间起点索引同一批节点。
+    uint64_t gameGeneration = 0; // 游戏基础卷缓存的发布代次。
+    bool updatingGame = false;   // 发布期间绕过游戏基础卷缓存。
 };

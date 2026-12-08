@@ -183,13 +183,13 @@ void runMapping(MappingSession& session, const std::string& name, HANDLE ready) 
     }
 }
 
-static uint64_t parseLocalWritebackBytes(std::string_view value) {
+static uint64_t parseLocalWritebackBytes(std::string_view option, std::string_view value) {
     constexpr uint64_t bytesPerMiB = 1024 * 1024;
     uint64_t mib = 0;
     const char* end = value.data() + value.size();
     const auto parsed = std::from_chars(value.data(), end, mib);
     if (parsed.ec != std::errc{} || parsed.ptr != end || mib > std::numeric_limits<uint64_t>::max() / bytesPerMiB) {
-        throw std::runtime_error("invalid --local-writeback-mib: expected a nonnegative decimal MiB count that fits in bytes");
+        throw std::runtime_error("invalid " + std::string(option) + ": expected a nonnegative decimal MiB count that fits in bytes");
     }
     return mib * bytesPerMiB;
 }
@@ -221,24 +221,37 @@ int main(int argc, char** argv) {
         }
         const bool dual = argc >= 6 && std::string_view(argv[4]) == "image" && std::string_view(argv[5]) == "game";
         const int required = dual ? 6 : 5;
-        const bool withLimit = argc == required + 2 && std::string_view(argv[required]) == "--local-writeback-mib";
-        if ((command != "map" && !service) || (argc != required && !withLimit)) {
+        if ((command != "map" && !service) || argc < required || (argc - required) % 2) {
             throw std::runtime_error(
                 "usage: mini-client map|service <ipv4> <port> (<export> | image game) [--local-writeback-mib N]"
+                " [--image-local-writeback-mib N (dual only)]"
                 "   OR   mini-client unmap <export>");
         }
-        const uint64_t localBytes = withLimit ? parseLocalWritebackBytes(argv[required + 1]) : 0;
+        uint64_t localBytes = 0, imageLocalBytes = 0;
+        bool hasLocalLimit = false, hasImageLimit = false;
+        for (int i = required; i < argc; i += 2) {
+            const std::string_view option = argv[i];
+            if (option == "--local-writeback-mib" && !hasLocalLimit) {
+                localBytes = parseLocalWritebackBytes(option, argv[i + 1]);
+                hasLocalLimit = true;
+            } else if (option == "--image-local-writeback-mib" && dual && !hasImageLimit) {
+                imageLocalBytes = parseLocalWritebackBytes(option, argv[i + 1]);
+                hasImageLimit = true;
+            } else {
+                throw std::runtime_error("unknown, unsupported, or repeated option: " + std::string(option));
+            }
+        }
         std::vector<std::string> exports{argv[4]};
         if (dual) exports.emplace_back(argv[5]);
         instance(exports.front());
-        if (service) return runService(argv[2], argv[3], std::move(exports), localBytes);
+        if (service) return runService(argv[2], argv[3], std::move(exports), localBytes, imageLocalBytes);
 
         Winsock runtime;
         const auto server = endpoint(argv[2], argv[3]);
         if (!dual) return mapExport(server, exports.front(), localBytes) ? 0 : 1;
         bool gameOk = false;
         std::thread game([&] { gameOk = mapExport(server, exports[1], localBytes); });
-        const bool imageOk = mapExport(server, exports.front(), 0);
+        const bool imageOk = mapExport(server, exports.front(), imageLocalBytes);
         game.join();
         return imageOk && gameOk ? 0 : 1;
     } catch (const std::exception& e) {

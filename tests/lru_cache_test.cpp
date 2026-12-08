@@ -82,6 +82,31 @@ TEST(LRUCacheTest, CapsAdjacentMergesButKeepsLargeNativeRequestsWhole) {
     EXPECT_FALSE(hitAt(cache, 2, oneMiB));
 }
 
+TEST(LRUCacheTest, OnlineGameUpdateRejectsLateReadsWithoutEvictingImage) {
+    LRUCache cache(16);
+    const uint8_t oldByte = 1;
+    const uint8_t newByte = 2;
+    uint8_t output = 0;
+    uint64_t before = 0;
+    uint64_t during = 0;
+    uint64_t after = 0;
+    cache.store(LRUCache::baseSource, 0, &oldByte, 1);
+    cache.store(LRUCache::gameSource, 0, &oldByte, 1);
+    EXPECT_TRUE(cache.read(LRUCache::gameSource, 0, &output, 1, &before).isHit());
+    cache.setGameUpdate(true);
+    EXPECT_FALSE(cache.read(LRUCache::gameSource, 0, &output, 1, &during).isHit());
+    cache.store(LRUCache::gameSource, 0, &oldByte, 1, during);
+    cache.setGameUpdate(false);
+    cache.store(LRUCache::gameSource, 0, &oldByte, 1, before);
+    cache.store(LRUCache::gameSource, 0, &oldByte, 1, during);
+    EXPECT_FALSE(cache.read(LRUCache::gameSource, 0, &output, 1, &after).isHit());
+    cache.store(LRUCache::gameSource, 0, &newByte, 1, after);
+    EXPECT_TRUE(cache.read(LRUCache::gameSource, 0, &output, 1).isHit());
+    EXPECT_EQ(output, newByte);
+    EXPECT_TRUE(cache.read(LRUCache::baseSource, 0, &output, 1).isHit());
+    EXPECT_EQ(output, oldByte);
+}
+
 TEST(LRUCacheTest, BypassCannotReturnStaleOverlappingData) {
     const uint8_t bytes[] = {1, 2, 3};
     LRUCache disabled(0);

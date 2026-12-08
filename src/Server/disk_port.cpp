@@ -343,7 +343,7 @@ private:
                 position = stop;
                 continue;
             }
-            const auto span = view->cache->read(readSource, sourceOffset, output, length);
+            const auto span = view->cache->read(readSource, sourceOffset, output, length, &cacheGeneration);
             readLength = static_cast<DWORD>(span.length());
             position += readLength;
             const char* sourceName = "base";
@@ -389,7 +389,7 @@ private:
     }
 
     void cacheRead() {
-        view->cache->store(readSource, sourceOffset, readOutput(), readLength);
+        view->cache->store(readSource, sourceOffset, readOutput(), readLength, cacheGeneration);
         readNext();
     }
 
@@ -485,6 +485,7 @@ private:
     std::function<void(uint32_t)> done;     // 通知网络层整笔 NBD 请求的结果。
     std::unique_ptr<void, FreePages> aligned; // 真实卷非缓冲读的对齐空间。
     CacheSourceId readSource = LRUCache::baseSource; // 当前区间的缓存来源。
+    uint64_t cacheGeneration = 0;          // 游戏基础卷读取开始时的缓存代次。
     HANDLE readFile = INVALID_HANDLE_VALUE; // 当前共享区间对应的源卷或已保存还原点。
     uint64_t sourceOffset = 0;              // 当前读取区间在对应来源中的起点。
     DWORD readLength = 0;                   // 当前命中或待补读的字节数。

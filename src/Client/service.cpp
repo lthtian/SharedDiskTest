@@ -12,7 +12,8 @@ std::array<HANDLE, 2> stopEvents{}; // 每块盘分别处理停止请求。
 HANDLE shutdownEvent;              // 两块盘共用预关机通知。
 sockaddr_in serverAddress{};
 std::vector<std::string> exports;   // 服务管理的导出名。
-uint64_t localWritebackBytes{}; // 当前挂盘会话的本地回写容量上限，单位为字节。
+uint64_t localWritebackBytes{};      // 单盘或双盘模式下游戏盘的本地回写额度，单位为字节。
+uint64_t imageLocalWritebackBytes{}; // 双盘模式下镜像盘的本地回写额度，单位为字节。
 
 void report(DWORD state, DWORD error = NO_ERROR) {
     SERVICE_STATUS status{};
@@ -50,7 +51,7 @@ void logFailure(const char* message) {
 void serveMapping(size_t index, HANDLE serviceReady) {
     const auto& exportName = exports[index];
     const auto stopEvent = stopEvents[index];
-    const auto localBytes = exports.size() == 2 && index == 0 ? 0 : localWritebackBytes;
+    const auto localBytes = exports.size() == 2 && index == 0 ? imageLocalWritebackBytes : localWritebackBytes;
     RemoteDisk remote(serverAddress, exportName);
     MappingSession session(remote, shutdownEvent, localBytes);
     LOG >> "connected export=" >> exportName >> " bytes=" >> remote.size();
@@ -180,13 +181,16 @@ void initializeClientLog(bool service) {
         logFailure("cannot initialize SharedDiskTest service log file");
 }
 
-int runService(const char* host, const char* port, std::vector<std::string> names, uint64_t writebackBytes) {
+int runService(const char* host, const char* port, std::vector<std::string> names,
+               uint64_t writebackBytes, uint64_t imageWritebackBytes) {
     Winsock init;
     serverAddress = endpoint(host, port);
     exports = std::move(names);
     localWritebackBytes = writebackBytes;
+    imageLocalWritebackBytes = imageWritebackBytes;
     LOG >> "starting service server=" >> host >> ':' >> port >> " exports=" >> exports.size()
-        >> " local_writeback_limit_bytes=" >> localWritebackBytes;
+        >> " local_writeback_limit_bytes=" >> localWritebackBytes
+        >> " image_local_writeback_limit_bytes=" >> imageLocalWritebackBytes;
     SERVICE_TABLE_ENTRYW table[] = {{const_cast<wchar_t*>(serviceName), serviceMain}, {nullptr, nullptr}};
     if (!StartServiceCtrlDispatcherW(table)) {
         throwLastWin32Error("start via the Windows service manager");
