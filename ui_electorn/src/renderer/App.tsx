@@ -3,8 +3,9 @@ import type { FormEvent, ReactNode } from "react";
 import { api, preview, useConsole } from "./useConsole";
 import type { History } from "./useConsole";
 import type { Client, Pending, Point, Sample, ServerInfo, Snapshot } from "../shared/console";
-import { defaultSettings } from "../shared/console";
+import { defaultSettings, unreadableServer } from "../shared/console";
 import { StartServer } from "./StartServer";
+import { CenterPage, GameUpdatePanel } from "./GameServices";
 import "./console.css";
 
 const icons = {
@@ -28,6 +29,7 @@ const icons = {
 
 type IconName = keyof typeof icons;
 const pages = [
+  { id: "center", label: "中心服务", icon: "server" },
   { id: "overview", label: "服务端总览", icon: "grid" },
   { id: "clients", label: "客户机", icon: "monitor" },
   { id: "points", label: "还原点", icon: "layers" },
@@ -245,6 +247,22 @@ function DiskCache({ cache, capacityMiB }: { cache: ServerInfo["cache"]; capacit
   );
 }
 
+function groupClients(clients: Client[]) {
+  const groups = new Map<string, Client[]>();
+  for (const client of clients) {
+    const group = groups.get(client.ip);
+    if (group) group.push(client);
+    else groups.set(client.ip, [client]);
+  }
+  return [...groups.values()].map(group => {
+    const first = group.find(client => client.exportName === "image") ?? group[0];
+    const totals = group.reduce((sum, { readRate, writeRate, inFlight }) => ({
+      readRate: sum.readRate + readRate, writeRate: sum.writeRate + writeRate, inFlight: sum.inFlight + inFlight
+    }), { readRate: 0, writeRate: 0, inFlight: 0 });
+    return { ...first, ...totals, connections: group };
+  });
+}
+
 function Overview({ data, history, current, openPage, openClient, onStop }: {
   onStop: () => void;
   data: Snapshot;
@@ -253,12 +271,15 @@ function Overview({ data, history, current, openPage, openClient, onStop }: {
   openPage: (page: Page) => void;
   openClient: (id: number) => void;
 }) {
-  const { server: serverInfo, clients } = data;
+  const { server: serverInfo } = data;
+  const clients = groupClients(data.clients);
 
   return (
     <>
       <PageTools action={<button className="button button--compact" disabled={data.activeSuperIp === null} onClick={onStop}>停止服务端</button>}>
-        <span>共享卷 <strong>{serverInfo.exportName}</strong></span>
+        <span>{data.settings.game || data.legacyDual ? "镜像盘" : "共享卷"} <strong>{data.settings.source || "盘符未上报"}</strong></span>
+        {data.settings.game && <span>游戏盘 <strong>{data.settings.game}</strong></span>}
+        {data.legacyDual && <span>双盘服务在线 · 详细配置需新版服务端</span>}
         <span>运行时长 <strong>{serverInfo.uptime}</strong></span>
       </PageTools>
       <div className="monitor-strip">
@@ -300,7 +321,7 @@ function Overview({ data, history, current, openPage, openClient, onStop }: {
           <dl className="totals-grid">
             <div><dt>读取</dt><dd>{formatBytes(serverInfo.readBytes)}</dd></div>
             <div><dt>写入</dt><dd>{formatBytes(serverInfo.writeBytes)}</dd></div>
-            <div><dt>挂盘</dt><dd>{serverInfo.mounts} 次</dd></div>
+            <div><dt>盘连接</dt><dd>{serverInfo.mounts} 次</dd></div>
             <div><dt>在途峰值</dt><dd>{serverInfo.peakInFlight} 笔</dd></div>
             <div><dt>排队峰值</dt><dd>{serverInfo.peakQueued} 笔</dd></div>
             <div><dt>错误</dt><dd>{serverInfo.errors} 笔</dd></div>
@@ -325,7 +346,8 @@ function IoTotals({ label, read, write, secondary }: { label: string; read: numb
 
 function ClientDetails({ client, data, setSuper }: { client: Client; data: Snapshot; setSuper: (action: RoleAction) => void }) {
   const hasReport = client.reports > 0;
-  const active = client.ip === data.activeSuperIp;
+  const imageConnection = client.exportName === data.server.exportName;
+  const active = imageConnection && client.ip === data.activeSuperIp;
   const catalog = data.catalog;
   const selected = client.ip === catalog?.superIp;
 
@@ -340,13 +362,13 @@ function ClientDetails({ client, data, setSuper }: { client: Client; data: Snaps
           {hasReport ? `客户机已上报 ${integers.format(client.reports)} 次` : "客户机尚未上报"}
         </span>
       </div>
-      <div className="client-role">
+      {imageConnection && <div className="client-role">
         <span><Icon name={active ? "person" : "monitor"} size={15} />{data.activeSuperIp === null ? "角色未知" : active ? "超级用户" : "普通用户"}</span>
         {catalog && (active !== selected) && data.activeSuperIp !== null &&
           <small>{selected ? "重启后成为超管" : "重启后恢复普通用户"}</small>}
         {catalog && !selected && <button type="button" className="button button--compact" onClick={() =>
           setSuper({ type: "super", id: client.id, ip: client.ip, previous: catalog.superIp, pendingIp: catalog.pending?.ip ?? "" })}>设为超管</button>}
-      </div>
+      </div>}
       <dl className="connection-stats">
         <div><dt>读取 IOPS</dt><dd className="read-text">{integers.format(client.readIops)}</dd></div>
         <div><dt>写入 IOPS</dt><dd className="write-text">{integers.format(client.writeIops)}</dd></div>
@@ -400,19 +422,23 @@ function ClientDetails({ client, data, setSuper }: { client: Client; data: Snaps
 }
 
 function Clients({ data, selectedId, onSelect, setSuper }: { data: Snapshot; selectedId: number | undefined; onSelect: (id: number) => void; setSuper: (action: RoleAction) => void }) {
-  const { clients, server: serverInfo } = data;
-  const selected = clients.find(client => client.id === selectedId) ?? clients[0];
+  const clients = groupClients(data.clients);
+  const selected = clients.find(client => client.connections.some(connection => connection.id === selectedId)) ?? clients[0];
+  const [selectedDisk, setSelectedDisk] = useState("image");
+  const dual = !!data.settings.game;
+  const connection = selected?.connections.find(client => !dual || client.exportName === selectedDisk);
 
   return (
     <>
       <PageTools>
         <span>当前在线挂盘 <strong className="mono">{integers.format(clients.length)}</strong> 台</span>
-        <span>导出卷 <strong className="mono">{serverInfo.exportName}</strong></span>
+        <span>{dual || data.legacyDual ? "镜像盘" : "共享卷"} <strong>{data.settings.source || "盘符未上报"}</strong></span>
+        {dual && <span>游戏盘 <strong>{data.settings.game}</strong></span>}
       </PageTools>
       <div className="client-layout">
         <section className="panel client-list" aria-labelledby="client-list-title">
           <div className="panel-head">
-            <div><h2 id="client-list-title">在线连接</h2><p>每秒传输量 MiB</p></div>
+            <div><h2 id="client-list-title">在线客户机</h2><p>每秒总传输量 MiB</p></div>
           </div>
           <ul className="client-connections">
             {clients.map(client => (
@@ -433,7 +459,17 @@ function Clients({ data, selectedId, onSelect, setSuper }: { data: Snapshot; sel
             ))}
           </ul>
         </section>
-        {selected ? <ClientDetails client={selected} data={data} setSuper={setSuper} /> : <p className="detail-empty">暂无选中的客户机</p>}
+        {selected ? <div className="client-detail">
+          {data.legacyDual && <p className="release-target">此服务版本没有上报各连接的盘类型</p>}
+          {dual && <div className="disk-switch" aria-label={selected.ip + " 的磁盘"}>
+            {(["image", "game"] as const).map(disk => <button type="button" key={disk} aria-pressed={selectedDisk === disk}
+              onClick={() => setSelectedDisk(disk)}>{disk === "image" ? "镜像盘" : "游戏盘"}
+              <small>{selected.connections.some(item => item.exportName === disk) ? "已挂载" : "未挂载"}</small>
+            </button>)}
+          </div>}
+          {connection ? <ClientDetails client={connection} data={data} setSuper={setSuper} />
+            : <p className="detail-empty">{selected.ip} 的{selectedDisk === "image" ? "镜像盘" : "游戏盘"}未挂载</p>}
+        </div> : <p className="detail-empty">暂无选中的客户机</p>}
       </div>
     </>
   );
@@ -577,6 +613,7 @@ export default function App() {
   const [busy, setBusy] = useState(false);
   const [actionError, setActionError] = useState("");
   const [notice, setNotice] = useState("");
+  const [centerOnline, setCenterOnline] = useState<boolean>();
   const workspace = useRef<HTMLElement>(null);
   const lastSettings = useRef(defaultSettings);
   useEffect(() => { if (data) lastSettings.current = data.settings }, [data]);
@@ -651,18 +688,23 @@ export default function App() {
         </div>
       </header>
       <main className={`workspace workspace--${data ? page : "start"}`} aria-labelledby={`nav-${page}`} ref={workspace}>
-        {!data && (message === "正在连接本机服务端" ? <p className="subtle" role="status">{message}</p>
+        {!data && page === "overview" && (message === "正在连接本机服务端" || message.startsWith(unreadableServer) ? <p className="subtle" role="status">{message}</p>
           : <StartServer initial={lastSettings.current} message={message} refresh={refresh} />)}
+        {!data && (page === "clients" || page === "points") && <p className="subtle" role="status">{message}</p>}
+        <CenterPage visible={page === "center"} onStatus={setCenterOnline} />
         {data && page === "overview" && <Overview data={data} history={history} current={current} openPage={openPage} openClient={openClient}
-          onStop={() => askAction({ type: "stop", online: data.clients.length })} />}
+          onStop={() => askAction({ type: "stop", online: groupClients(data.clients).length })} />}
+        {data?.settings.game && <GameUpdatePanel key={data.instance} snapshot={data} visible={page === "overview"} />}
         {data && page === "clients" && <Clients data={data} selectedId={selectedId} onSelect={setSelectedId} setSuper={askAction} />}
         {data && page === "points" && (catalog ? <RestorePoints points={catalog.points} currentId={catalog.currentId}
-          pending={catalog.pending} online={data.clients.some(c => c.ip === catalog.pending?.ip)}
+          pending={catalog.pending} online={data.clients.some(c => c.ip === catalog.pending?.ip && (!c.exportName || c.exportName === data.server.exportName))}
           configuredSuper={catalog.superIp} onAction={askAction} />
           : <p className="field-error" role="alert">{data.catalogError}</p>)}
       </main>
       <footer className="statusbar">
-        <span className={data ? "server-state" : "subtle"}>{data ? <><i />运行中</> : "未连接"}</span>
+        <span className={data || message.startsWith(unreadableServer) ? "server-state" : "subtle"}>{data ? <><i />磁盘服务运行中</> :
+          message.startsWith(unreadableServer) ? "磁盘服务在线 · 状态不可读" : "磁盘服务未连接"}</span>
+        <span className={centerOnline ? "server-state" : "subtle"}>{centerOnline ? <><i />中心在线</> : centerOnline === false ? "中心未连接" : "检测中心中"}</span>
         {data && <><span>服务器 <b>{data.server.ip}</b></span><span>端口 <b>{data.server.port}</b></span></>}
         <span className="demo-label">{preview ? "演示数据" : "本机控制台"}</span>
       </footer>

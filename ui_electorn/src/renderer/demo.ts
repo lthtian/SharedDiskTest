@@ -75,17 +75,42 @@ export function previewApi(): ConsoleApi {
     demoClients.reduce((t, c) => t + c[key], 0)
   let activeSuperIp = pendingWriteback.ip, running = true
   let settings = { ...defaultSettings, ip: serverInfo.ip }
+  let centerRunning = true
+  let releases = [{ id: 'pvz-hybrid', directory: '植物大战僵尸杂交版', version: '0.32.1' }]
+  const applied = new Map<string, string>()
   let catalog = { points: initialPoints, currentId: serverInfo.initialCurrentPoint, pending: pendingWriteback as typeof pendingWriteback | null, superIp: activeSuperIp }
   const server = { ...serverInfo, readRate: sum('readRate'), writeRate: sum('writeRate'), readIops: sum('readIops'),
     writeIops: sum('writeIops'), inFlight: sum('inFlight'), queued: sum('queued') }
   return {
     async minimize() { return { ok: true, value: undefined } },
+    async centerStatus() { return { ok: true, value: centerRunning } },
+    async centerStart() { centerRunning = true; return { ok: true, value: undefined } },
+    async centerStop() { centerRunning = false; return { ok: true, value: undefined } },
+    async centerGames() { return { ok: true, value: releases } },
+    async chooseGameFolder(first) { return { ok: true, value: first ? 'D:\\ksource_test\\新游戏' : 'D:\\版本来源' } },
+    async centerPublish(request) {
+      const current = releases.find(item => item.id === request.id)
+      releases = releases.filter(item => item.id !== request.id).concat({
+        id: request.id, version: request.version, directory: current?.directory ?? request.directory.split('\\').pop()!
+      })
+      return { ok: true, value: undefined }
+    },
+    async gameState(request) { return { ok: true, value: { applied: applied.get(request.id) } } },
+    async gameUpdate(request) {
+      const game = releases.find(item => item.id === request.id)
+      if (!game) return { ok: false, message: '中心未发布该游戏' }
+      applied.set(game.id, game.version)
+      return { ok: true, value: { version: game.version, reused: 1024 ** 2, downloaded: 0 } }
+    },
     async snapshot() {
       if (!running) return { ok: false, message: '本机服务端尚未启动' }
       const capacityBytes = settings.cacheMiB * 1024 ** 2
       const cache = { usedBytes: Math.min(capacityBytes, 182 * 1024 ** 2), hitBytes: capacityBytes ? gib(12.8) : 0,
         readBytes: gib(16), privateReadBytes: gib(2.64) }
-      const value: Snapshot = { server: { ...server, ip: settings.ip, port: settings.port, exportName: settings.source[0], cache }, clients: demoClients, catalog, instance: 'preview', second: 600, activeSuperIp, settings }
+      const exportName = settings.game ? 'image' : settings.source[0]
+      const clients = demoClients.map(client => ({ ...client, exportName }))
+      if (settings.game) clients.push({ ...demoClients[0], id: 15, exportName: 'game' })
+      const value: Snapshot = { server: { ...server, ip: settings.ip, port: settings.port, exportName, cache }, clients, catalog, instance: 'preview', second: 600, activeSuperIp, settings }
       return { ok: true, value }
     },
     async start(next) {

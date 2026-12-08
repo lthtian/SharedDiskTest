@@ -31,7 +31,7 @@ html[data-window-preview] .console-shell {
   overflow: hidden;
   line-height: 1.45; font-size: 13px; background: var(--paper);
 }
-button, input { font: inherit; }
+button, input, select { font: inherit; }
 button { border: 0; padding: 0; background: transparent; color: inherit; cursor: pointer; }
 button:disabled { opacity: .42; cursor: default; }
 :where(button, input, [tabindex]):focus-visible { outline: 2px solid #198e79; outline-offset: 2px; }
@@ -73,6 +73,22 @@ html:not([data-window-preview]) .toolbar { -webkit-app-region: drag; user-select
 .start-server .start-fields { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr); gap: 2px 16px; }
 .start-server > button { margin-top: 16px; }
 .start-server .field-error { margin-top: 10px; overflow-wrap: anywhere; }
+.center-toggle { display: flex; align-items: center; gap: 5px; margin-top: 12px; }
+.center-page fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
+.release-form { max-width: 485px; }
+.release-form select { min-width: 0; padding: 6px; background: white; color: var(--ink); border: 1px solid #8fa79a; }
+.release-form fieldset > button { margin-top: 14px; }
+.release-target { margin: 8px 0; color: var(--quiet); font-size: 12px; overflow-wrap: anywhere; }
+.folder-field { display: flex; align-items: center; gap: 9px; }
+.folder-field button { flex-shrink: 0; }
+.folder-field span { overflow-wrap: anywhere; }
+.game-update { margin-top: 18px; padding: 12px 0; border-top: 1px solid #dce4dc; }
+.game-update-form { display: flex; align-items: end; flex-wrap: wrap; gap: 9px; }
+.game-update-form .field { margin-top: 0; min-width: min(235px, 100%); }
+.disk-switch { display: flex; gap: 4px; margin-bottom: 10px; }
+.disk-switch button { padding: 6px 10px; background: var(--wash); }
+.disk-switch button[aria-pressed="true"] { color: var(--teal); box-shadow: inset 0 -2px #247154; }
+.disk-switch small { margin-left: 6px; color: var(--quiet); }
 .client-role { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-top: 9px; }
 .client-role span, .client-role-icon { display: inline-flex; align-items: center; gap: 5px; }
 .client-role small { color: var(--quiet); }
@@ -236,12 +252,17 @@ html[data-window-preview] .console-shell:has(.action-dialog[open])::after { cont
 @media (max-width: 770px) {
   .toolbar { padding-inline: 12px; }
   .brand-caption { display: none; }
+  .navigation button { padding-inline: 8px; }
   .workspace { padding-inline: 14px; }
   .monitor-strip { grid-template-columns: 136px minmax(0, 1fr); }
   .overview-lower { gap: 14px; }
   .client-layout { grid-template-columns: 155px minmax(0, 1fr); gap: 12px; }
   .detail-grid { grid-template-columns: 1fr; gap: 10px; }
   .client-detail .panel-head { flex-wrap: wrap; }
+}
+@media (max-width: 680px) {
+  .navigation button svg { display: none; }
+  .navigation button { white-space: nowrap; }
 }
 @media (max-width: 610px) {
   html[data-window-preview] .console-shell { width: calc(100% - 12px); height: min(560px, calc(100% - 12px)); }

@@ -200,13 +200,22 @@ int wmain(int argc, wchar_t** argv) {
         const auto exports = openExport(argv[4], writeback, cacheBytes, cache, dual ? "image" : "");
         const auto game = dual ? openExport(argv[6], writeback, cacheBytes, cache, "game", true) : nullptr;
         NbdServer server(std::move(listener), exports, game);
+        ConsoleVolumes volumes;
+        volumes.imageDrive = logging::utf8(driveName(argv[4]));
+        if (dual) volumes.gameDrive = logging::utf8(driveName(argv[6]));
         std::optional<GameUpdatePipe> updater;
         if (center) {
             const auto drive = driveName(argv[6]);
             const auto id = volumeId(drive);
+            char centerIp[INET_ADDRSTRLEN]{};
+            if (!inet_ntop(AF_INET, &center->sin_addr, centerIp, sizeof(centerIp)))
+                throw std::runtime_error("format center IPv4");
+            volumes.centerIp = centerIp;
+            volumes.centerPort = ntohs(center->sin_port);
             // 卷标识的格式是 \\?\Volume{GUID}\，目录只使用 Volume{GUID}。
-            const auto state = ::game::fs::path(imageDirectory(writeback)) / L"game_updates" /
-                               id.substr(4, id.size() - 5);
+            const auto stateId = id.substr(4, id.size() - 5);
+            volumes.gameStateId = logging::utf8(stateId);
+            const auto state = ::game::fs::path(imageDirectory(writeback)) / L"game_updates" / stateId;
             updater.emplace(gameUpdatePipeName(ip, ntohs(address.sin_port)),
                 makeGameUpdater(*center, drive + L"\\", state, cache));
         }
@@ -216,7 +225,8 @@ int wmain(int argc, wchar_t** argv) {
         std::optional<ConsoleSnapshotPipe> console;
         try {
             console.emplace([&server] { return server.statistics(); }, logging::utf8(ip), ntohs(address.sin_port),
-                            exports->name(), logging::utf8(driveName(writeback)), exports->activeSuperIp(), cacheBytes / (1024 * 1024));
+                            exports->name(), logging::utf8(driveName(writeback)), exports->activeSuperIp(),
+                            cacheBytes / (1024 * 1024), std::move(volumes));
         } catch (const std::exception& e) {
             LOG.error() >> "console unavailable: " >> e.what();
         }

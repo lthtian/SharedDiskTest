@@ -60,10 +60,10 @@ void trafficFields(std::ostream& out, const TrafficStats& t) {
 }
 
 ConsoleSnapshotPipe::ConsoleSnapshotPipe(SnapshotFunc readStats, std::string ip, unsigned port,
-        std::string exportName, std::string writeback, std::string activeSuperIp, size_t cacheMiB)
+        std::string exportName, std::string writeback, std::string activeSuperIp, size_t cacheMiB, ConsoleVolumes volumes)
     : readStats(std::move(readStats)), ip(std::move(ip)), port(port), exportName(std::move(exportName)),
       writeback(std::move(writeback)), activeSuperIp(std::move(activeSuperIp)), cacheMiB(cacheMiB),
-      stop(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {
+      volumes(std::move(volumes)), stop(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {
     if (!stop.value) throwLastWin32Error("create console shutdown event");
     worker = std::thread([this] {
         try { serve(); } catch (const std::exception& e) { LOG.error() >> e.what(); }
@@ -86,7 +86,10 @@ std::string ConsoleSnapshotPipe::snapshot() const {
         << ",\"privateReadBytes\":" << sources.writebackBytes << '}'
         << ",\"pid\":" << GetCurrentProcessId() << ",\"startedAtMs\":" << stats.startedAtMs
         << ",\"sampledAtMs\":" << stats.sampledAtMs << ",\"ip\":\"" << ip << "\",\"port\":" << port
-        << ",\"exportName\":\"" << exportName << "\",\"writeback\":\"" << writeback << "\",\"mounts\":" << stats.mounts
+        << ",\"exportName\":\"" << exportName << "\",\"imageDrive\":\"" << volumes.imageDrive
+        << "\",\"gameDrive\":\"" << volumes.gameDrive << "\",\"centerIp\":\"" << volumes.centerIp
+        << "\",\"centerPort\":" << volumes.centerPort << ",\"gameStateId\":\"" << volumes.gameStateId
+        << "\",\"writeback\":\"" << writeback << "\",\"mounts\":" << stats.mounts
         << ",\"peakInFlight\":" << stats.total.peakInFlight << ",\"peakQueued\":" << stats.total.peakQueued
         << ",\"errors\":" << stats.total.errors << ',';
     trafficFields(out, stats.total);
@@ -96,6 +99,7 @@ std::string ConsoleSnapshotPipe::snapshot() const {
         if (!first) out << ',';
         first = false;
         out << "{\"id\":" << conn.id << ",\"ip\":\"" << conn.ip << "\",\"port\":" << conn.port
+            << ",\"exportName\":\"" << conn.exportName << '"'
             << ",\"attachedAtMs\":" << conn.attachedAtMs << ",\"p95ReadUs\":" << conn.traffic.read.recentLatency.p95Us
             << ",\"p95WriteUs\":" << conn.traffic.write.recentLatency.p95Us
             << ",\"recentReadSamples\":" << conn.traffic.read.recentLatency.samples << ",\"recentWriteSamples\":" << conn.traffic.write.recentLatency.samples

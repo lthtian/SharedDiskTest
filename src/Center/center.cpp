@@ -119,6 +119,11 @@ void serveConnection(const Socket& socket, const fs::path& root) {
     std::vector<FileEntry> files;
     for (;;) {
         const auto op = receiveFrame(socket, 16);
+        if (op == "ping") {
+            sendFrame(socket, "ok");
+            sendFrame(socket, "SharedDiskTest.Center");
+            return;
+        }
         try {
             const auto app = receiveFrame(socket, 64);
             validateId(app);
@@ -168,15 +173,42 @@ void serveConnection(const Socket& socket, const fs::path& root) {
     }
 }
 
+std::wstring stopEventName(const sockaddr_in& address) {
+    wchar_t ip[INET_ADDRSTRLEN]{};
+    if (!InetNtopW(AF_INET, &address.sin_addr, ip, INET_ADDRSTRLEN))
+        throw std::runtime_error("format center address");
+    return std::wstring(L"Local\\SharedDiskTest.Center.Stop.") + ip + L"." + std::to_wstring(ntohs(address.sin_port));
+}
+
+void stopCenter(const char* ip, const char* port) {
+    Winsock winsock;
+    const auto name = stopEventName(endpoint(ip, port));
+    Handle signal{OpenEventW(EVENT_MODIFY_STATE, FALSE, name.c_str())};
+    if (!signal.value && GetLastError() == ERROR_FILE_NOT_FOUND)
+        throw std::runtime_error("center stop event not found");
+    if (!signal.value || !SetEvent(signal.value)) throwLastWin32Error("stop center");
+}
+
 void serve(const fs::path& root, const char* ip, const char* port) {
     Winsock winsock;
     Socket listener(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
     const auto address = endpoint(ip, port);
     if (bind(listener.fd, reinterpret_cast<const sockaddr*>(&address), sizeof(address)) ||
         listen(listener.fd, SOMAXCONN)) throw std::runtime_error("listen for release requests");
+    const auto name = stopEventName(address);
+    Handle stop{CreateEventW(nullptr, TRUE, FALSE, name.c_str())};
+    if (!stop.value) throwLastWin32Error("create center stop event");
+    if (GetLastError() == ERROR_ALREADY_EXISTS) throw std::runtime_error("center stop event already exists");
     const auto connections = std::make_shared<std::atomic<unsigned>>(0);
     std::cout << "center ready on " << ip << ':' << port << std::endl;
-    for (;;) {
+    while (WaitForSingleObject(stop.value, 0) == WAIT_TIMEOUT) {
+        fd_set readable;
+        FD_ZERO(&readable);
+        FD_SET(listener.fd, &readable);
+        timeval timeout{0, 200000};
+        const int ready = select(0, &readable, nullptr, nullptr, &timeout);
+        if (ready == SOCKET_ERROR) throw std::runtime_error("wait for center connections");
+        if (ready == 0 || WaitForSingleObject(stop.value, 0) == WAIT_OBJECT_0) continue;
         Socket client(accept(listener.fd, nullptr, nullptr));
         if (connections->load() >= 16) continue;
         ++*connections;
@@ -205,10 +237,12 @@ int wmain(int argc, wchar_t** argv) {
         const std::wstring_view operation = argc > 1 ? argv[1] : L"";
         if (argc == 4 && operation == L"serve")
             serve(library, logging::utf8(argv[2]).c_str(), logging::utf8(argv[3]).c_str());
+        else if (argc == 4 && operation == L"stop")
+            stopCenter(logging::utf8(argv[2]).c_str(), logging::utf8(argv[3]).c_str());
         else if (argc == 6 && operation == L"publish" && std::wstring_view(argv[4]) == L"--from")
             publish(root, library, logging::utf8(argv[2]), logging::utf8(argv[3]), argv[5]);
         else
-            throw std::runtime_error("usage: mini-center serve <ipv4> <port> | publish <id> <version> --from <directory>");
+            throw std::runtime_error("usage: mini-center serve|stop <ipv4> <port> | publish <id> <version> --from <directory>");
         return 0;
     } catch (const winrt::hresult_error& error) {
         std::cerr << winrt::to_string(error.message()) << '\n';

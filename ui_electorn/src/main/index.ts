@@ -1,7 +1,8 @@
-import { app, BrowserWindow, ipcMain, Menu, nativeTheme } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeTheme } from 'electron'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { errorMessage, getSnapshot, runCommand, startServer } from './backend'
+import { errorMessage, gameState, gameUpdate, getSnapshot, runCommand, startServer } from './backend'
+import { centerGames, centerPublish, centerStart, centerStatus, centerStop, sourceRoot } from './center'
 import type { Command, LaunchSettings } from '../shared/console'
 
 function openConsole() {
@@ -34,6 +35,19 @@ function openConsole() {
   handle<LaunchSettings>('console:start', startServer)
   handle<Command>('console:command', runCommand)
   handle('console:minimize', async () => window.minimize())
+  handle('center:status', centerStatus)
+  handle('center:start', centerStart)
+  handle('center:stop', centerStop)
+  handle('center:games', centerGames)
+  handle('center:publish', centerPublish)
+  handle<boolean>('center:folder', async firstRelease => {
+    const selection = await dialog.showOpenDialog(window, {
+      title: '选择游戏版本目录', defaultPath: firstRelease ? sourceRoot : undefined, properties: ['openDirectory']
+    })
+    return selection.canceled ? null : selection.filePaths[0] ?? null
+  })
+  handle('game:state', gameState)
+  handle('game:update', gameUpdate)
   return window.loadURL(pageUrl)
 }
 

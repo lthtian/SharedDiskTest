@@ -39,7 +39,7 @@ html[data-window-preview] .console-shell {
   overflow: hidden;
   line-height: 1.45; font-size: 13px; background: var(--paper);
 }
-button, input { font: inherit; }
+button, input, select { font: inherit; }
 button { border: 0; padding: 0; background: transparent; color: inherit; cursor: pointer; }
 button:disabled { opacity: .42; cursor: default; }
 :where(button, input, [tabindex]):focus-visible { outline: 2px solid #198e79; outline-offset: 2px; }
@@ -81,6 +81,22 @@ html:not([data-window-preview]) .toolbar { -webkit-app-region: drag; user-select
 .start-server .start-fields { display: grid; grid-template-columns: minmax(0, 1.5fr) minmax(0, 1fr); gap: 2px 16px; }
 .start-server > button { margin-top: 16px; }
 .start-server .field-error { margin-top: 10px; overflow-wrap: anywhere; }
+.center-toggle { display: flex; align-items: center; gap: 5px; margin-top: 12px; }
+.center-page fieldset { border: 0; padding: 0; margin: 0; min-width: 0; }
+.release-form { max-width: 485px; }
+.release-form select { min-width: 0; padding: 6px; background: white; color: var(--ink); border: 1px solid #8fa79a; }
+.release-form fieldset > button { margin-top: 14px; }
+.release-target { margin: 8px 0; color: var(--quiet); font-size: 12px; overflow-wrap: anywhere; }
+.folder-field { display: flex; align-items: center; gap: 9px; }
+.folder-field button { flex-shrink: 0; }
+.folder-field span { overflow-wrap: anywhere; }
+.game-update { margin-top: 18px; padding: 12px 0; border-top: 1px solid #dce4dc; }
+.game-update-form { display: flex; align-items: end; flex-wrap: wrap; gap: 9px; }
+.game-update-form .field { margin-top: 0; min-width: min(235px, 100%); }
+.disk-switch { display: flex; gap: 4px; margin-bottom: 10px; }
+.disk-switch button { padding: 6px 10px; background: var(--wash); }
+.disk-switch button[aria-pressed="true"] { color: var(--teal); box-shadow: inset 0 -2px #247154; }
+.disk-switch small { margin-left: 6px; color: var(--quiet); }
 .client-role { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-top: 9px; }
 .client-role span, .client-role-icon { display: inline-flex; align-items: center; gap: 5px; }
 .client-role small { color: var(--quiet); }
@@ -244,12 +260,17 @@ html[data-window-preview] .console-shell:has(.action-dialog[open])::after { cont
 @media (max-width: 770px) {
   .toolbar { padding-inline: 12px; }
   .brand-caption { display: none; }
+  .navigation button { padding-inline: 8px; }
   .workspace { padding-inline: 14px; }
   .monitor-strip { grid-template-columns: 136px minmax(0, 1fr); }
   .overview-lower { gap: 14px; }
   .client-layout { grid-template-columns: 155px minmax(0, 1fr); gap: 12px; }
   .detail-grid { grid-template-columns: 1fr; gap: 10px; }
   .client-detail .panel-head { flex-wrap: wrap; }
+}
+@media (max-width: 680px) {
+  .navigation button svg { display: none; }
+  .navigation button { white-space: nowrap; }
 }
 @media (max-width: 610px) {
   html[data-window-preview] .console-shell { width: calc(100% - 12px); height: min(560px, calc(100% - 12px)); }
@@ -7369,7 +7390,9 @@ var m = reactDomExports;
   createRoot = m.createRoot;
   m.hydrateRoot;
 }
-const defaultSettings = { ip: "192.168.234.1", port: 11809, source: "F:", writeback: "D:", cacheMiB: 256 };
+const defaultCenter = { ip: "192.168.234.1", port: 11810 };
+const unreadableServer = "已检测到服务端运行，但无法读取状态";
+const defaultSettings = { ip: defaultCenter.ip, port: 11809, source: "F:", game: "G:", center: defaultCenter, writeback: "D:", cacheMiB: 256 };
 const GiB = 1024 ** 3;
 const gib = (value) => Math.round(value * GiB);
 const demoClients = [
@@ -7586,6 +7609,9 @@ function previewApi() {
   const sum = (key) => demoClients.reduce((t2, c) => t2 + c[key], 0);
   let activeSuperIp = pendingWriteback.ip, running = true;
   let settings = { ...defaultSettings, ip: serverInfo.ip };
+  let centerRunning = true;
+  let releases = [{ id: "pvz-hybrid", directory: "植物大战僵尸杂交版", version: "0.32.1" }];
+  const applied = /* @__PURE__ */ new Map();
   let catalog = { points: initialPoints, currentId: serverInfo.initialCurrentPoint, pending: pendingWriteback, superIp: activeSuperIp };
   const server = {
     ...serverInfo,
@@ -7600,6 +7626,41 @@ function previewApi() {
     async minimize() {
       return { ok: true, value: void 0 };
     },
+    async centerStatus() {
+      return { ok: true, value: centerRunning };
+    },
+    async centerStart() {
+      centerRunning = true;
+      return { ok: true, value: void 0 };
+    },
+    async centerStop() {
+      centerRunning = false;
+      return { ok: true, value: void 0 };
+    },
+    async centerGames() {
+      return { ok: true, value: releases };
+    },
+    async chooseGameFolder(first) {
+      return { ok: true, value: first ? "D:\\ksource_test\\新游戏" : "D:\\版本来源" };
+    },
+    async centerPublish(request) {
+      const current = releases.find((item) => item.id === request.id);
+      releases = releases.filter((item) => item.id !== request.id).concat({
+        id: request.id,
+        version: request.version,
+        directory: current?.directory ?? request.directory.split("\\").pop()
+      });
+      return { ok: true, value: void 0 };
+    },
+    async gameState(request) {
+      return { ok: true, value: { applied: applied.get(request.id) } };
+    },
+    async gameUpdate(request) {
+      const game = releases.find((item) => item.id === request.id);
+      if (!game) return { ok: false, message: "中心未发布该游戏" };
+      applied.set(game.id, game.version);
+      return { ok: true, value: { version: game.version, reused: 1024 ** 2, downloaded: 0 } };
+    },
     async snapshot() {
       if (!running) return { ok: false, message: "本机服务端尚未启动" };
       const capacityBytes = settings.cacheMiB * 1024 ** 2;
@@ -7609,7 +7670,10 @@ function previewApi() {
         readBytes: gib(16),
         privateReadBytes: gib(2.64)
       };
-      const value = { server: { ...server, ip: settings.ip, port: settings.port, exportName: settings.source[0], cache }, clients: demoClients, catalog, instance: "preview", second: 600, activeSuperIp, settings };
+      const exportName = settings.game ? "image" : settings.source[0];
+      const clients = demoClients.map((client) => ({ ...client, exportName }));
+      if (settings.game) clients.push({ ...demoClients[0], id: 15, exportName: "game" });
+      const value = { server: { ...server, ip: settings.ip, port: settings.port, exportName, cache }, clients, catalog, instance: "preview", second: 600, activeSuperIp, settings };
       return { ok: true, value };
     },
     async start(next) {
@@ -7684,8 +7748,12 @@ function StartServer({ initial, message, refresh }) {
   const [ip, setIp] = reactExports.useState(initial.ip);
   const [port, setPort] = reactExports.useState(String(initial.port));
   const [source, setSource] = reactExports.useState(initial.source);
+  const [game, setGame] = reactExports.useState(initial.game ?? defaultSettings.game ?? "G:");
   const [writeback, setWriteback] = reactExports.useState(initial.writeback);
   const [cache, setCache] = reactExports.useState(String(initial.cacheMiB));
+  const [useCenter, setUseCenter] = reactExports.useState(!!initial.center);
+  const [centerIp, setCenterIp] = reactExports.useState(initial.center?.ip ?? defaultCenter.ip);
+  const [centerPort, setCenterPort] = reactExports.useState(String(initial.center?.port ?? defaultCenter.port));
   const [busy, setBusy] = reactExports.useState(false);
   const [error, setError] = reactExports.useState("");
   async function start(event) {
@@ -7694,7 +7762,8 @@ function StartServer({ initial, message, refresh }) {
     setBusy(true);
     setError("");
     try {
-      const result = await api.start({ ip: ip.trim(), port: Number(port), source, writeback, cacheMiB: cache === "" ? 256 : Number(cache) });
+      const center = useCenter ? { ip: centerIp.trim(), port: Number(centerPort) } : void 0;
+      const result = await api.start({ ip: ip.trim(), port: Number(port), source, game, center, writeback, cacheMiB: cache === "" ? 256 : Number(cache) });
       if (!result.ok) throw new Error(result.message);
       await refresh(true);
     } catch (e) {
@@ -7716,8 +7785,12 @@ function StartServer({ initial, message, refresh }) {
         /* @__PURE__ */ jsxRuntimeExports.jsx("input", { required: true, type: "number", min: "1", max: "65535", value: port, onChange: (e) => setPort(e.target.value) })
       ] }),
       /* @__PURE__ */ jsxRuntimeExports.jsxs("label", { className: "field", children: [
-        "共享盘",
+        "镜像盘",
         /* @__PURE__ */ jsxRuntimeExports.jsx("input", { required: true, pattern: "[A-Za-z]:?", value: source, onChange: (e) => setSource(e.target.value) })
+      ] }),
+      /* @__PURE__ */ jsxRuntimeExports.jsxs("label", { className: "field", children: [
+        "游戏盘",
+        /* @__PURE__ */ jsxRuntimeExports.jsx("input", { required: true, pattern: "[A-Za-z]:?", value: game, onChange: (e) => setGame(e.target.value) })
       ] }),
       /* @__PURE__ */ jsxRuntimeExports.jsxs("label", { className: "field", children: [
         "回写盘",
@@ -7726,10 +7799,327 @@ function StartServer({ initial, message, refresh }) {
       /* @__PURE__ */ jsxRuntimeExports.jsxs("label", { className: "field", children: [
         "服务端缓存 MiB",
         /* @__PURE__ */ jsxRuntimeExports.jsx("input", { type: "number", min: "0", placeholder: "256", value: cache, onChange: (e) => setCache(e.target.value) })
+      ] }),
+      useCenter && /* @__PURE__ */ jsxRuntimeExports.jsxs(jsxRuntimeExports.Fragment, { children: [
+        /* @__PURE__ */ jsxRuntimeExports.jsxs("label", { className: "field", children: [
+          "中心 IP",
+          /* @__PURE__ */ jsxRuntimeExports.jsx("input", { required: true, value: centerIp, onChange: (e) => setCenterIp(e.target.value) })
+        ] }),
+        /* @__PURE__ */ jsxRuntimeExports.jsxs("label", { className: "field", children: [
+          "中心端口",
+          /* @__PURE__ */ jsxRuntimeExports.jsx("input", { required: true, type: "number", min: "1", max: "65535", value: centerPort, onChange: (e) => setCenterPort(e.target.value) })
+        ] })
       ] })
+    ] }),
+    /* @__PURE__ */ jsxRuntimeExports.jsxs("label", { className: "center-toggle", children: [
+      /* @__PURE__ */ jsxRuntimeExports.jsx("input", { type: "checkbox", checked: useCenter, onChange: (e) => setUseCenter(e.target.checked) }),
+      " 配置游戏更新中心"
     ] }),
     error && error !== message && /* @__PURE__ */ jsxRuntimeExports.jsx("p", { role: "alert", className: "field-error", children: error }),
     /* @__PURE__ */ jsxRuntimeExports.jsx("button", { type: "submit", disabled: busy || !api, className: "button button--primary", children: busy ? "正在启动" : "启动服务端" })
+  ] });
+}
+function valueOf(result) {
+  if (!result.ok) throw new Error(result.message);
+  return result.value;
+}
+function useGames(active) {
+  const [games, setGames] = reactExports.useState([]);
+  const [error, setError] = reactExports.useState("");
+  async function reload() {
+    if (api) setGames(valueOf(await api.centerGames()));
+  }
+  reactExports.useEffect(() => {
+    if (!active || !api) return;
+    let mounted = true;
+    const refresh = async () => {
+      try {
+        const list = valueOf(await api.centerGames());
+        if (mounted) {
+          setGames(list);
+          setError("");
+        }
+      } catch (reason) {
+        if (mounted) setError(String(reason));
+      }
+    };
+    void refresh();
+    const timer = window.setInterval(refresh, 3e3);
+    return () => {
+      mounted = false;
+      window.clearInterval(timer);
+    };
+  }, [active]);
+  return { games, error, reload };
+}
+function CenterPage({ visible, onStatus }) {
+  const [endpoint, setEndpoint] = reactExports.useState(defaultCenter);
+  const [status, setStatus] = reactExports.useState();
+  const [filter, setFilter] = reactExports.useState("");
+  const [selected, setSelected] = reactExports.useState("");
+  const [id2, setId] = reactExports.useState("");
+  const [version, setVersion] = reactExports.useState("");
+  const [directory, setDirectory] = reactExports.useState("");
+  const [busy, setBusy] = reactExports.useState();
+  const [message, setMessage] = reactExports.useState("");
+  const [error, setError] = reactExports.useState("");
+  const { games, error: listError, reload } = useGames(visible);
+  const game = games.find((item) => item.id === selected);
+  const choices = games.filter((item) => item.id === selected || (item.directory + " " + item.id).toLowerCase().includes(filter.trim().toLowerCase()));
+  const changingState = busy === "start" || busy === "stop";
+  reactExports.useEffect(() => {
+    if (status !== void 0) onStatus(status);
+  }, [status, onStatus]);
+  reactExports.useEffect(() => {
+    if (!api || changingState) return;
+    let mounted = true;
+    let failures = 0;
+    let timer;
+    const refresh = async () => {
+      const ready = await api.centerStatus(endpoint).then((result) => result.ok && result.value, () => false);
+      if (!mounted) return;
+      failures = ready ? 0 : failures + 1;
+      if (ready || failures >= 3) setStatus(ready);
+      else setStatus((previous) => previous ?? false);
+      timer = window.setTimeout(refresh, 2e3);
+    };
+    void refresh();
+    return () => {
+      mounted = false;
+      window.clearInterval(timer);
+    };
+  }, [endpoint, changingState]);
+  async function start(event) {
+    event.preventDefault();
+    if (!api || busy) return;
+    setBusy("start");
+    setError("");
+    try {
+      valueOf(await api.centerStart(endpoint));
+      setStatus(true);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      setBusy(void 0);
+    }
+  }
+  async function stop() {
+    if (!api || busy) return;
+    setBusy("stop");
+    setError("");
+    setMessage("");
+    try {
+      valueOf(await api.centerStop(endpoint));
+      setStatus(false);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      setBusy(void 0);
+    }
+  }
+  async function choose() {
+    if (!api || busy) return;
+    setBusy("choose");
+    setError("");
+    try {
+      const folder = valueOf(await api.chooseGameFolder(selected === "+"));
+      if (folder) setDirectory(folder);
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      setBusy(void 0);
+    }
+  }
+  async function publish(event) {
+    event.preventDefault();
+    if (!api || busy || !directory || !game && selected !== "+") return;
+    setBusy("publish");
+    setMessage("");
+    setError("");
+    try {
+      const gameId = game?.id ?? id2.trim();
+      const release = version.trim();
+      valueOf(await api.centerPublish({ endpoint, id: gameId, version: release, directory, isNew: selected === "+" }));
+      setSelected(gameId);
+      setId("");
+      setVersion("");
+      setDirectory("");
+      setMessage(gameId + " " + release + " 已发布");
+      await reload();
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      setBusy(void 0);
+    }
+  }
+  return /* @__PURE__ */ jsxRuntimeExports.jsxs("section", { className: "center-page", hidden: !visible, "aria-label": "中心服务", children: [
+    !status && /* @__PURE__ */ jsxRuntimeExports.jsxs("form", { className: "start-server", onSubmit: start, children: [
+      /* @__PURE__ */ jsxRuntimeExports.jsx("h2", { children: "启动中心服务" }),
+      /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "subtle", children: busy === "start" ? "正在启动" : status === void 0 ? "正在检查本机中心服务" : "本机中心服务未运行" }),
+      /* @__PURE__ */ jsxRuntimeExports.jsxs("fieldset", { className: "start-fields", disabled: !!busy, children: [
+        /* @__PURE__ */ jsxRuntimeExports.jsxs("label", { className: "field", children: [
+          "监听 IP",
+          /* @__PURE__ */ jsxRuntimeExports.jsx("input", { required: true, value: endpoint.ip, onChange: (e) => setEndpoint({ ...endpoint, ip: e.target.value.trim() }) })
+        ] }),
+        /* @__PURE__ */ jsxRuntimeExports.jsxs("label", { className: "field", children: [
+          "端口",
+          /* @__PURE__ */ jsxRuntimeExports.jsx("input", { required: true, type: "number", min: "1", max: "65535", value: endpoint.port || "", onChange: (e) => setEndpoint({ ...endpoint, port: Number(e.target.value) }) })
+        ] })
+      ] }),
+      /* @__PURE__ */ jsxRuntimeExports.jsx("button", { className: "button button--primary", disabled: !!busy, children: "启动中心服务" })
+    ] }),
+    status && /* @__PURE__ */ jsxRuntimeExports.jsxs(jsxRuntimeExports.Fragment, { children: [
+      /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "page-tools", children: [
+        /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "page-context", children: [
+          /* @__PURE__ */ jsxRuntimeExports.jsxs("span", { className: "server-state", children: [
+            /* @__PURE__ */ jsxRuntimeExports.jsx("i", {}),
+            "中心服务运行中"
+          ] }),
+          /* @__PURE__ */ jsxRuntimeExports.jsxs("span", { children: [
+            endpoint.ip,
+            " · ",
+            endpoint.port
+          ] })
+        ] }),
+        /* @__PURE__ */ jsxRuntimeExports.jsx("button", { type: "button", className: "button button--compact", disabled: !!busy, onClick: stop, children: busy === "stop" ? "正在停止" : "停止中心服务" })
+      ] }),
+      /* @__PURE__ */ jsxRuntimeExports.jsxs("form", { className: "release-form", onSubmit: publish, children: [
+        /* @__PURE__ */ jsxRuntimeExports.jsx("h2", { children: "发布游戏版本" }),
+        /* @__PURE__ */ jsxRuntimeExports.jsxs("fieldset", { disabled: !!busy, children: [
+          games.length > 0 && /* @__PURE__ */ jsxRuntimeExports.jsxs("label", { className: "field", children: [
+            "搜索游戏",
+            /* @__PURE__ */ jsxRuntimeExports.jsx("input", { value: filter, onChange: (e) => setFilter(e.target.value), placeholder: "目录名或游戏 ID" })
+          ] }),
+          /* @__PURE__ */ jsxRuntimeExports.jsxs("label", { className: "field", children: [
+            "游戏资源",
+            /* @__PURE__ */ jsxRuntimeExports.jsxs("select", { required: true, value: selected, onChange: (e) => {
+              setSelected(e.target.value);
+              setVersion("");
+              setDirectory("");
+              setMessage("");
+              setError("");
+            }, children: [
+              /* @__PURE__ */ jsxRuntimeExports.jsx("option", { value: "", disabled: true, children: "选择游戏资源" }),
+              choices.map((item) => /* @__PURE__ */ jsxRuntimeExports.jsxs("option", { value: item.id, children: [
+                item.directory,
+                " · ",
+                item.id,
+                " · ",
+                item.version
+              ] }, item.id)),
+              /* @__PURE__ */ jsxRuntimeExports.jsx("option", { value: "+", children: "新增游戏" })
+            ] })
+          ] }),
+          game && /* @__PURE__ */ jsxRuntimeExports.jsxs("p", { className: "release-target", children: [
+            "目标目录 ",
+            /* @__PURE__ */ jsxRuntimeExports.jsx("strong", { children: game.directory }),
+            "　最新版本 ",
+            /* @__PURE__ */ jsxRuntimeExports.jsx("strong", { children: game.version })
+          ] }),
+          selected === "+" && /* @__PURE__ */ jsxRuntimeExports.jsxs("label", { className: "field", children: [
+            "游戏 ID",
+            /* @__PURE__ */ jsxRuntimeExports.jsx("input", { required: true, value: id2, maxLength: 64, onChange: (e) => setId(e.target.value) })
+          ] }),
+          selected && /* @__PURE__ */ jsxRuntimeExports.jsxs(jsxRuntimeExports.Fragment, { children: [
+            /* @__PURE__ */ jsxRuntimeExports.jsxs("label", { className: "field", children: [
+              "版本号",
+              /* @__PURE__ */ jsxRuntimeExports.jsx("input", { required: true, value: version, maxLength: 64, onChange: (e) => setVersion(e.target.value) })
+            ] }),
+            /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "field", children: [
+              "源目录",
+              /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "folder-field", children: [
+                /* @__PURE__ */ jsxRuntimeExports.jsx("button", { type: "button", className: "button", onClick: choose, children: "选择文件夹" }),
+                /* @__PURE__ */ jsxRuntimeExports.jsx("span", { children: directory || (selected === "+" ? "选择 D:\\ksource_test 下的直接子目录" : "选择新版的解压目录") })
+              ] })
+            ] }),
+            /* @__PURE__ */ jsxRuntimeExports.jsx("button", { type: "submit", className: "button button--primary", disabled: !directory, children: busy === "publish" ? "正在发布" : "发布版本" })
+          ] })
+        ] })
+      ] })
+    ] }),
+    busy === "publish" && /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "release-target", role: "status", children: "正在复制并生成版本清单" }),
+    message && /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "release-target", role: "status", children: message }),
+    (error || listError) && /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "field-error", role: "alert", children: error || listError })
+  ] });
+}
+function formatMiB(bytes) {
+  return (bytes / 1024 ** 2).toFixed(1) + " MiB";
+}
+function GameUpdatePanel({ snapshot, visible }) {
+  const [id2, setId] = reactExports.useState("");
+  const [status, setStatus] = reactExports.useState({});
+  const [result, setResult] = reactExports.useState();
+  const [busy, setBusy] = reactExports.useState(false);
+  const [error, setError] = reactExports.useState("");
+  const { games, error: listError } = useGames(visible);
+  const game = games.find((item) => item.id === id2.trim());
+  const center = snapshot.settings.center;
+  const instance = snapshot.instance;
+  reactExports.useEffect(() => {
+    setStatus({});
+    if (!api || !id2.trim() || !center || !visible) return;
+    let mounted = true;
+    const refresh = () => api.gameState({ instance, id: id2.trim() }).then((response) => {
+      if (mounted && response.ok) setStatus(response.value);
+    }, () => {
+    });
+    void refresh();
+    const timer = window.setInterval(refresh, 2e3);
+    return () => {
+      mounted = false;
+      window.clearInterval(timer);
+    };
+  }, [id2, instance, visible, center?.ip, center?.port, result]);
+  async function update(event) {
+    event.preventDefault();
+    if (!api || busy) return;
+    setBusy(true);
+    setError("");
+    setResult(void 0);
+    try {
+      setResult(valueOf(await api.gameUpdate({ instance, id: id2.trim() })));
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : String(reason));
+    } finally {
+      setBusy(false);
+    }
+  }
+  return /* @__PURE__ */ jsxRuntimeExports.jsxs("section", { className: "game-update", hidden: !visible, "aria-label": "游戏盘更新", children: [
+    /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "section-head", children: [
+      /* @__PURE__ */ jsxRuntimeExports.jsx("h2", { children: "游戏盘更新" }),
+      /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: "subtle", children: snapshot.settings.game })
+    ] }),
+    center ? /* @__PURE__ */ jsxRuntimeExports.jsxs(jsxRuntimeExports.Fragment, { children: [
+      /* @__PURE__ */ jsxRuntimeExports.jsxs("form", { className: "game-update-form", onSubmit: update, children: [
+        /* @__PURE__ */ jsxRuntimeExports.jsxs("label", { className: "field", children: [
+          "游戏 ID",
+          /* @__PURE__ */ jsxRuntimeExports.jsx("input", { list: "available-games", required: true, value: id2, disabled: busy, onChange: (e) => {
+            setId(e.target.value);
+            setResult(void 0);
+            setError("");
+          } })
+        ] }),
+        /* @__PURE__ */ jsxRuntimeExports.jsx("datalist", { id: "available-games", children: games.map((item) => /* @__PURE__ */ jsxRuntimeExports.jsx("option", { value: item.id, children: item.directory }, item.id)) }),
+        /* @__PURE__ */ jsxRuntimeExports.jsx("button", { className: "button button--primary", disabled: busy, children: busy ? "更新中" : "更新游戏" })
+      ] }),
+      id2 && /* @__PURE__ */ jsxRuntimeExports.jsxs("p", { className: "release-target", children: [
+        "中心最新 ",
+        /* @__PURE__ */ jsxRuntimeExports.jsx("strong", { children: game?.version ?? "未知" }),
+        "　游戏盘已应用 ",
+        /* @__PURE__ */ jsxRuntimeExports.jsx("strong", { children: result?.version ?? status.applied ?? "暂无记录" }),
+        status.pending && /* @__PURE__ */ jsxRuntimeExports.jsxs(jsxRuntimeExports.Fragment, { children: [
+          "　待完成 ",
+          /* @__PURE__ */ jsxRuntimeExports.jsx("strong", { children: status.pending })
+        ] })
+      ] }),
+      result && /* @__PURE__ */ jsxRuntimeExports.jsxs("p", { className: "release-target", role: "status", children: [
+        "更新完成　复用 ",
+        formatMiB(result.reused),
+        "　下载 ",
+        formatMiB(result.downloaded)
+      ] }),
+      (error || listError) && /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "field-error", role: "alert", children: error || listError })
+    ] }) : /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "subtle", children: "启动服务端时可配置游戏更新中心" })
   ] });
 }
 const icons = {
@@ -7772,6 +8162,7 @@ const icons = {
   close: /* @__PURE__ */ jsxRuntimeExports.jsx("path", { d: "m6 6 12 12M6 18 18 6" })
 };
 const pages = [
+  { id: "center", label: "中心服务", icon: "server" },
   { id: "overview", label: "服务端总览", icon: "grid" },
   { id: "clients", label: "客户机", icon: "monitor" },
   { id: "points", label: "还原点", icon: "layers" }
@@ -8037,14 +8428,38 @@ function DiskCache({ cache, capacityMiB }) {
     ] })
   ] });
 }
+function groupClients(clients) {
+  const groups = /* @__PURE__ */ new Map();
+  for (const client of clients) {
+    const group = groups.get(client.ip);
+    if (group) group.push(client);
+    else groups.set(client.ip, [client]);
+  }
+  return [...groups.values()].map((group) => {
+    const first = group.find((client) => client.exportName === "image") ?? group[0];
+    const totals = group.reduce((sum, { readRate, writeRate, inFlight }) => ({
+      readRate: sum.readRate + readRate,
+      writeRate: sum.writeRate + writeRate,
+      inFlight: sum.inFlight + inFlight
+    }), { readRate: 0, writeRate: 0, inFlight: 0 });
+    return { ...first, ...totals, connections: group };
+  });
+}
 function Overview({ data, history, current, openPage, openClient, onStop }) {
-  const { server: serverInfo2, clients } = data;
+  const { server: serverInfo2 } = data;
+  const clients = groupClients(data.clients);
   return /* @__PURE__ */ jsxRuntimeExports.jsxs(jsxRuntimeExports.Fragment, { children: [
     /* @__PURE__ */ jsxRuntimeExports.jsxs(PageTools, { action: /* @__PURE__ */ jsxRuntimeExports.jsx("button", { className: "button button--compact", disabled: data.activeSuperIp === null, onClick: onStop, children: "停止服务端" }), children: [
       /* @__PURE__ */ jsxRuntimeExports.jsxs("span", { children: [
-        "共享卷 ",
-        /* @__PURE__ */ jsxRuntimeExports.jsx("strong", { children: serverInfo2.exportName })
+        data.settings.game || data.legacyDual ? "镜像盘" : "共享卷",
+        " ",
+        /* @__PURE__ */ jsxRuntimeExports.jsx("strong", { children: data.settings.source || "盘符未上报" })
       ] }),
+      data.settings.game && /* @__PURE__ */ jsxRuntimeExports.jsxs("span", { children: [
+        "游戏盘 ",
+        /* @__PURE__ */ jsxRuntimeExports.jsx("strong", { children: data.settings.game })
+      ] }),
+      data.legacyDual && /* @__PURE__ */ jsxRuntimeExports.jsx("span", { children: "双盘服务在线 · 详细配置需新版服务端" }),
       /* @__PURE__ */ jsxRuntimeExports.jsxs("span", { children: [
         "运行时长 ",
         /* @__PURE__ */ jsxRuntimeExports.jsx("strong", { children: serverInfo2.uptime })
@@ -8138,7 +8553,7 @@ function Overview({ data, history, current, openPage, openClient, onStop }) {
             /* @__PURE__ */ jsxRuntimeExports.jsx("dd", { children: formatBytes(serverInfo2.writeBytes) })
           ] }),
           /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { children: [
-            /* @__PURE__ */ jsxRuntimeExports.jsx("dt", { children: "挂盘" }),
+            /* @__PURE__ */ jsxRuntimeExports.jsx("dt", { children: "盘连接" }),
             /* @__PURE__ */ jsxRuntimeExports.jsxs("dd", { children: [
               serverInfo2.mounts,
               " 次"
@@ -8189,7 +8604,8 @@ function IoTotals({ label, read, write, secondary }) {
 }
 function ClientDetails({ client, data, setSuper }) {
   const hasReport = client.reports > 0;
-  const active = client.ip === data.activeSuperIp;
+  const imageConnection = client.exportName === data.server.exportName;
+  const active = imageConnection && client.ip === data.activeSuperIp;
   const catalog = data.catalog;
   const selected = client.ip === catalog?.superIp;
   return /* @__PURE__ */ jsxRuntimeExports.jsxs("section", { className: "panel client-detail", "aria-labelledby": "detail-title", children: [
@@ -8213,7 +8629,7 @@ function ClientDetails({ client, data, setSuper }) {
       ] }),
       /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: `report-chip${hasReport ? " report-chip--known" : ""}`, children: hasReport ? `客户机已上报 ${integers.format(client.reports)} 次` : "客户机尚未上报" })
     ] }),
-    /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "client-role", children: [
+    imageConnection && /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "client-role", children: [
       /* @__PURE__ */ jsxRuntimeExports.jsxs("span", { children: [
         /* @__PURE__ */ jsxRuntimeExports.jsx(Icon, { name: active ? "person" : "monitor", size: 15 }),
         data.activeSuperIp === null ? "角色未知" : active ? "超级用户" : "普通用户"
@@ -8294,8 +8710,11 @@ function ClientDetails({ client, data, setSuper }) {
   ] });
 }
 function Clients({ data, selectedId, onSelect, setSuper }) {
-  const { clients, server: serverInfo2 } = data;
-  const selected = clients.find((client) => client.id === selectedId) ?? clients[0];
+  const clients = groupClients(data.clients);
+  const selected = clients.find((client) => client.connections.some((connection2) => connection2.id === selectedId)) ?? clients[0];
+  const [selectedDisk, setSelectedDisk] = reactExports.useState("image");
+  const dual = !!data.settings.game;
+  const connection = selected?.connections.find((client) => !dual || client.exportName === selectedDisk);
   return /* @__PURE__ */ jsxRuntimeExports.jsxs(jsxRuntimeExports.Fragment, { children: [
     /* @__PURE__ */ jsxRuntimeExports.jsxs(PageTools, { children: [
       /* @__PURE__ */ jsxRuntimeExports.jsxs("span", { children: [
@@ -8304,15 +8723,20 @@ function Clients({ data, selectedId, onSelect, setSuper }) {
         " 台"
       ] }),
       /* @__PURE__ */ jsxRuntimeExports.jsxs("span", { children: [
-        "导出卷 ",
-        /* @__PURE__ */ jsxRuntimeExports.jsx("strong", { className: "mono", children: serverInfo2.exportName })
+        dual || data.legacyDual ? "镜像盘" : "共享卷",
+        " ",
+        /* @__PURE__ */ jsxRuntimeExports.jsx("strong", { children: data.settings.source || "盘符未上报" })
+      ] }),
+      dual && /* @__PURE__ */ jsxRuntimeExports.jsxs("span", { children: [
+        "游戏盘 ",
+        /* @__PURE__ */ jsxRuntimeExports.jsx("strong", { children: data.settings.game })
       ] })
     ] }),
     /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "client-layout", children: [
       /* @__PURE__ */ jsxRuntimeExports.jsxs("section", { className: "panel client-list", "aria-labelledby": "client-list-title", children: [
         /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "panel-head", children: /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { children: [
-          /* @__PURE__ */ jsxRuntimeExports.jsx("h2", { id: "client-list-title", children: "在线连接" }),
-          /* @__PURE__ */ jsxRuntimeExports.jsx("p", { children: "每秒传输量 MiB" })
+          /* @__PURE__ */ jsxRuntimeExports.jsx("h2", { id: "client-list-title", children: "在线客户机" }),
+          /* @__PURE__ */ jsxRuntimeExports.jsx("p", { children: "每秒总传输量 MiB" })
         ] }) }),
         /* @__PURE__ */ jsxRuntimeExports.jsx("ul", { className: "client-connections", children: clients.map((client) => /* @__PURE__ */ jsxRuntimeExports.jsx("li", { children: /* @__PURE__ */ jsxRuntimeExports.jsxs(
           "button",
@@ -8340,7 +8764,28 @@ function Clients({ data, selectedId, onSelect, setSuper }) {
           }
         ) }, client.id)) })
       ] }),
-      selected ? /* @__PURE__ */ jsxRuntimeExports.jsx(ClientDetails, { client: selected, data, setSuper }) : /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "detail-empty", children: "暂无选中的客户机" })
+      selected ? /* @__PURE__ */ jsxRuntimeExports.jsxs("div", { className: "client-detail", children: [
+        data.legacyDual && /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "release-target", children: "此服务版本没有上报各连接的盘类型" }),
+        dual && /* @__PURE__ */ jsxRuntimeExports.jsx("div", { className: "disk-switch", "aria-label": selected.ip + " 的磁盘", children: ["image", "game"].map((disk) => /* @__PURE__ */ jsxRuntimeExports.jsxs(
+          "button",
+          {
+            type: "button",
+            "aria-pressed": selectedDisk === disk,
+            onClick: () => setSelectedDisk(disk),
+            children: [
+              disk === "image" ? "镜像盘" : "游戏盘",
+              /* @__PURE__ */ jsxRuntimeExports.jsx("small", { children: selected.connections.some((item) => item.exportName === disk) ? "已挂载" : "未挂载" })
+            ]
+          },
+          disk
+        )) }),
+        connection ? /* @__PURE__ */ jsxRuntimeExports.jsx(ClientDetails, { client: connection, data, setSuper }) : /* @__PURE__ */ jsxRuntimeExports.jsxs("p", { className: "detail-empty", children: [
+          selected.ip,
+          " 的",
+          selectedDisk === "image" ? "镜像盘" : "游戏盘",
+          "未挂载"
+        ] })
+      ] }) : /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "detail-empty", children: "暂无选中的客户机" })
     ] })
   ] });
 }
@@ -8539,6 +8984,7 @@ function App() {
   const [busy, setBusy] = reactExports.useState(false);
   const [actionError, setActionError] = reactExports.useState("");
   const [notice, setNotice] = reactExports.useState("");
+  const [centerOnline, setCenterOnline] = reactExports.useState();
   const workspace = reactExports.useRef(null);
   const lastSettings = reactExports.useRef(defaultSettings);
   reactExports.useEffect(() => {
@@ -8619,7 +9065,9 @@ function App() {
       ] })
     ] }),
     /* @__PURE__ */ jsxRuntimeExports.jsxs("main", { className: `workspace workspace--${data ? page : "start"}`, "aria-labelledby": `nav-${page}`, ref: workspace, children: [
-      !data && (message === "正在连接本机服务端" ? /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "subtle", role: "status", children: message }) : /* @__PURE__ */ jsxRuntimeExports.jsx(StartServer, { initial: lastSettings.current, message, refresh })),
+      !data && page === "overview" && (message === "正在连接本机服务端" || message.startsWith(unreadableServer) ? /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "subtle", role: "status", children: message }) : /* @__PURE__ */ jsxRuntimeExports.jsx(StartServer, { initial: lastSettings.current, message, refresh })),
+      !data && (page === "clients" || page === "points") && /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "subtle", role: "status", children: message }),
+      /* @__PURE__ */ jsxRuntimeExports.jsx(CenterPage, { visible: page === "center", onStatus: setCenterOnline }),
       data && page === "overview" && /* @__PURE__ */ jsxRuntimeExports.jsx(
         Overview,
         {
@@ -8628,9 +9076,10 @@ function App() {
           current,
           openPage,
           openClient,
-          onStop: () => askAction({ type: "stop", online: data.clients.length })
+          onStop: () => askAction({ type: "stop", online: groupClients(data.clients).length })
         }
       ),
+      data?.settings.game && /* @__PURE__ */ jsxRuntimeExports.jsx(GameUpdatePanel, { snapshot: data, visible: page === "overview" }, data.instance),
       data && page === "clients" && /* @__PURE__ */ jsxRuntimeExports.jsx(Clients, { data, selectedId, onSelect: setSelectedId, setSuper: askAction }),
       data && page === "points" && (catalog ? /* @__PURE__ */ jsxRuntimeExports.jsx(
         RestorePoints,
@@ -8638,17 +9087,21 @@ function App() {
           points: catalog.points,
           currentId: catalog.currentId,
           pending: catalog.pending,
-          online: data.clients.some((c) => c.ip === catalog.pending?.ip),
+          online: data.clients.some((c) => c.ip === catalog.pending?.ip && (!c.exportName || c.exportName === data.server.exportName)),
           configuredSuper: catalog.superIp,
           onAction: askAction
         }
       ) : /* @__PURE__ */ jsxRuntimeExports.jsx("p", { className: "field-error", role: "alert", children: data.catalogError }))
     ] }),
     /* @__PURE__ */ jsxRuntimeExports.jsxs("footer", { className: "statusbar", children: [
-      /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: data ? "server-state" : "subtle", children: data ? /* @__PURE__ */ jsxRuntimeExports.jsxs(jsxRuntimeExports.Fragment, { children: [
+      /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: data || message.startsWith(unreadableServer) ? "server-state" : "subtle", children: data ? /* @__PURE__ */ jsxRuntimeExports.jsxs(jsxRuntimeExports.Fragment, { children: [
         /* @__PURE__ */ jsxRuntimeExports.jsx("i", {}),
-        "运行中"
-      ] }) : "未连接" }),
+        "磁盘服务运行中"
+      ] }) : message.startsWith(unreadableServer) ? "磁盘服务在线 · 状态不可读" : "磁盘服务未连接" }),
+      /* @__PURE__ */ jsxRuntimeExports.jsx("span", { className: centerOnline ? "server-state" : "subtle", children: centerOnline ? /* @__PURE__ */ jsxRuntimeExports.jsxs(jsxRuntimeExports.Fragment, { children: [
+        /* @__PURE__ */ jsxRuntimeExports.jsx("i", {}),
+        "中心在线"
+      ] }) : centerOnline === false ? "中心未连接" : "检测中心中" }),
       data && /* @__PURE__ */ jsxRuntimeExports.jsxs(jsxRuntimeExports.Fragment, { children: [
         /* @__PURE__ */ jsxRuntimeExports.jsxs("span", { children: [
           "服务器 ",

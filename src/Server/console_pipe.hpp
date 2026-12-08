@@ -6,10 +6,16 @@
 
 using SnapshotFunc = std::function<ServerStatsSnapshot()>;
 
+struct ConsoleVolumes {
+    std::string imageDrive, gameDrive, centerIp, gameStateId;
+    unsigned centerPort = 0;
+};
+
 class ConsoleSnapshotPipe {
 public:
     ConsoleSnapshotPipe(SnapshotFunc readStats, std::string ip, unsigned port,
-                        std::string exportName, std::string writeback, std::string activeSuperIp, size_t cacheMiB);
+                        std::string exportName, std::string writeback, std::string activeSuperIp, size_t cacheMiB,
+                        ConsoleVolumes volumes = {});
     ~ConsoleSnapshotPipe();
     ConsoleSnapshotPipe(const ConsoleSnapshotPipe&) = delete;
     ConsoleSnapshotPipe& operator=(const ConsoleSnapshotPipe&) = delete;
@@ -24,6 +30,7 @@ private:
     std::string writeback;       // 管理命令所需的回写盘符。
     std::string activeSuperIp;   // 此次服务启动时实际载入的超管地址。
     size_t cacheMiB;             // 此实例的缓存容量。
+    ConsoleVolumes volumes;      // 导出盘符和游戏更新配置。
     Handle stop;                 // 取消管道等待与在途传输。
     std::thread worker;          // 管理连接独立于磁盘和网络 IOCP。
 };

@@ -4,7 +4,8 @@ import { isIPv4 } from 'node:net'
 import { isAbsolute, join } from 'node:path'
 import { promisify } from 'node:util'
 import type { Catalog, Client, Command, LaunchSettings, Point, Snapshot } from '../shared/console'
-import { defaultSettings } from '../shared/console'
+import { defaultSettings, unreadableServer } from '../shared/console'
+import { centerGames, readRecord, releaseId, validateEndpoint } from './center'
 
 const exec = promisify(execFile)
 const pipeDirectory = '\\\\.\\pipe\\'
@@ -70,7 +71,7 @@ function pointId(value: unknown): number {
   return value
 }
 
-async function readCatalog(drive: string, volume: string): Promise<Catalog> {
+async function readCatalog(drive: string, volume?: string): Promise<Catalog> {
   const base: Catalog = { points: [{ id: 0, name: '基础盘', parentId: null }], currentId: 0, pending: null, superIp: '' }
   let content: string
   try { content = await readFile(join(drive + '\\', 'kimage_test', 'restore_points.json'), 'utf8') }
@@ -78,7 +79,7 @@ async function readCatalog(drive: string, volume: string): Promise<Catalog> {
   const data = JSON.parse(content)
   base.superIp = data.superIp ?? ''
   if (data.publishingName) throw new Error('服务端正在发布或恢复还原点')
-  if (data.volume && data.volume !== volume) throw new Error('还原点目录属于其他共享卷')
+  if (volume && data.volume && data.volume !== volume) throw new Error('还原点目录属于其他共享卷')
   const known = new Set([0])
   for (const item of data.points) {
     const id = pointId(item.id), parentId = pointId(item.parentId)
@@ -91,7 +92,7 @@ async function readCatalog(drive: string, volume: string): Promise<Catalog> {
   if (!known.has(base.currentId)) throw new Error('当前还原点不存在')
   if (data.pending) {
     const parentId = pointId(data.pending.parentId)
-    if (!isIPv4(data.pending.ip) || data.pending.volume !== volume || !known.has(parentId))
+    if (!isIPv4(data.pending.ip) || data.pending.volume !== (volume || data.volume) || !known.has(parentId))
       throw new Error('临时回写记录无效')
     base.pending = { ip: data.pending.ip, parentId }
   }
@@ -102,7 +103,7 @@ type Traffic = {
   readBps: number; writeBps: number; readIops: number; writeIops: number; inFlight: number
   queued: number; readBytes: number; writeBytes: number
 }
-type Connection = Omit<Client, 'readRate' | 'writeRate' | 'duration' | 'exportName'> & Traffic & { attachedAtMs: number }
+type Connection = Omit<Client, 'readRate' | 'writeRate' | 'duration'> & Traffic & { attachedAtMs: number }
 function rates(t: Traffic) {
   return { readRate: t.readBps / mib, writeRate: t.writeBps / mib, readIops: t.readIops,
     writeIops: t.writeIops, inFlight: t.inFlight, queued: t.queued }
@@ -111,21 +112,28 @@ function rates(t: Traffic) {
 async function readSnapshot(endpoint?: { name: string; ip: string; port: number }) {
   endpoint ??= await locatePipe()
   const w = JSON.parse(await readPipe(endpoint.name))
+  const legacyDual = w.exportName === 'image' && !w.imageDrive && !w.gameDrive
+  const source = w.imageDrive || (typeof w.exportName === 'string' && /^[A-Z]$/.test(w.exportName) ? w.exportName + ':' : '')
+  const game = w.gameDrive || undefined
+  const dual = w.exportName === 'image' && (legacyDual || /^[A-Z]:$/.test(game ?? ''))
   if (w.version !== 1 || w.ip !== endpoint.ip || w.port !== endpoint.port ||
-      typeof w.writeback !== 'string' || !/^[A-Z]:$/.test(w.writeback) || !/^[A-Z]$/.test(w.exportName) ||
+      typeof w.writeback !== 'string' || !/^[A-Z]:$/.test(w.writeback) || (!legacyDual && !/^[A-Z]:$/.test(source)) ||
+      (!dual && !/^[A-Z]$/.test(w.exportName)) ||
       !Array.isArray(w.connections)) throw new Error('服务端快照格式不兼容')
-  const clients = w.connections.map((c: Connection) => ({ ...c, ...rates(c), exportName: w.exportName,
+  const center = dual && w.centerIp ? validateEndpoint({ ip: w.centerIp, port: w.centerPort }) : undefined
+  const clients = w.connections.map((c: Connection) => ({ ...c, ...rates(c), exportName: dual ? c.exportName ?? '' : w.exportName,
     duration: duration(w.sampledAtMs - c.attachedAtMs) }))
   const server = { ...rates(w), ip: w.ip, port: w.port, exportName: w.exportName, uptime: duration(w.sampledAtMs - w.startedAtMs),
     mounts: w.mounts, readBytes: w.readBytes, writeBytes: w.writeBytes, peakInFlight: w.peakInFlight,
     peakQueued: w.peakQueued, errors: w.errors, cache: w.cache }
   const snapshot: Snapshot = { server, clients, instance: [w.ip, w.port, w.pid, w.startedAtMs].join('/'),
-    second: Math.floor(w.sampledAtMs / 1000) - 1, catalog: null,
+    second: Math.floor(w.sampledAtMs / 1000) - 1, catalog: null, legacyDual,
     activeSuperIp: typeof w.activeSuperIp === 'string' ? w.activeSuperIp : null,
-    settings: { ip: w.ip, port: w.port, source: w.exportName + ':', writeback: w.writeback, cacheMiB: w.cacheMiB ?? defaultSettings.cacheMiB } }
-  try { snapshot.catalog = await readCatalog(w.writeback, w.exportName) }
+    settings: { ip: w.ip, port: w.port, source, game, center, writeback: w.writeback, cacheMiB: w.cacheMiB ?? defaultSettings.cacheMiB } }
+  try { snapshot.catalog = await readCatalog(w.writeback, source[0]) }
   catch (error) { snapshot.catalogError = '读取还原点目录失败　' + errorMessage(error) }
-  return { snapshot, drive: w.writeback as string }
+  const gameStateId = /^Volume\{[a-fA-F0-9-]{36}\}$/.test(w.gameStateId) ? String(w.gameStateId) : undefined
+  return { snapshot, drive: w.writeback as string, gameStateId }
 }
 
 export function errorMessage(error: unknown) { return error instanceof Error ? error.message : String(error) }
@@ -141,7 +149,9 @@ function poll() {
 }
 export async function getSnapshot() {
   try { return (await (launching ?? poll())).snapshot } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') throw new Error('本机服务端尚未启动')
+    const code = (error as NodeJS.ErrnoException).code
+    if (code === 'ENOENT') throw new Error('本机服务端尚未启动')
+    if (code === 'EACCES' || code === 'EPERM') throw new Error(unreadableServer + '，请使用管理员权限打开控制台')
     throw error
   }
 }
@@ -168,23 +178,26 @@ function normalizeSettings(s: LaunchSettings): LaunchSettings {
     return name.trim()[0].toUpperCase() + ':'
   }
   const source = drive(s.source), writeback = drive(s.writeback)
-  if (source === writeback) throw new Error('共享盘和回写盘需要使用不同的卷')
+  const game = s.game ? drive(s.game) : undefined
+  const center = game && s.center ? validateEndpoint(s.center) : undefined
+  if (source === writeback || game === source || game === writeback) throw new Error('镜像盘、游戏盘和回写盘需要使用不同的卷')
   if (!Number.isSafeInteger(s.cacheMiB) || s.cacheMiB < 0 || s.cacheMiB >= 2 ** 44)
     throw new Error('缓存容量须为有效的非负整数')
-  return { ip: s.ip.trim(), port: s.port, source, writeback, cacheMiB: s.cacheMiB }
+  return { ip: s.ip.trim(), port: s.port, source, game, center, writeback, cacheMiB: s.cacheMiB }
 }
 
 let launching: ReturnType<typeof readSnapshot> | undefined
 let managedChild: ReturnType<typeof spawn> | undefined
 
 async function launch(settings: LaunchSettings) {
-  const { ip, port, source, writeback, cacheMiB } = settings
+  const { ip, port, source, game, center, writeback, cacheMiB } = settings
   const endpoint = { name: prefix + ip + '.' + port, ip, port }
   const connect = async () => {
     const state = await withReadTimeout(readSnapshot(endpoint))
     const actual = state.snapshot.settings
-    if (source !== actual.source || writeback !== actual.writeback || cacheMiB !== actual.cacheMiB)
-      throw new Error('此地址已有服务端在运行，使用的盘符或缓存与输入不一致')
+    if (source !== actual.source || game !== actual.game || writeback !== actual.writeback || cacheMiB !== actual.cacheMiB ||
+        center?.ip !== actual.center?.ip || center?.port !== actual.center?.port)
+      throw new Error('此地址已有服务端在运行，配置与输入不一致')
     target = ip + ':' + port
     return state
   }
@@ -193,7 +206,9 @@ async function launch(settings: LaunchSettings) {
   }
   if (managedChild) throw new Error('后台进程仍在运行，请等待服务端就绪')
   const exe = await findServerExe()
-  const child = spawn(exe, [ip, String(port), '--source', source, '--writeback', writeback, '--cache-mib', String(cacheMiB)],
+  const volumes = game ? ['--image', source, '--game', game] : ['--source', source]
+  const centerArgs = center ? ['--center', center.ip, String(center.port)] : []
+  const child = spawn(exe, [ip, String(port), ...volumes, '--writeback', writeback, '--cache-mib', String(cacheMiB), ...centerArgs],
     { windowsHide: true, detached: true, stdio: ['ignore', 'ignore', 'pipe'] })
   managedChild = child
   let stderr = '', failure = ''
@@ -237,7 +252,7 @@ export async function runCommand(command: Command) {
       args = ['console-stop', pid, started]
     } else if (!catalog) throw new Error('还原点目录暂时不可用')
     else if (command.type === 'super') {
-      if (!snapshot.clients.some(c => c.id === command.id && c.ip === command.ip) ||
+      if (!snapshot.clients.some(c => c.id === command.id && c.ip === command.ip && c.exportName === snapshot.server.exportName) ||
           !isIPv4(command.ip) || catalog.superIp !== command.previous ||
           (catalog.pending?.ip ?? '') !== command.pendingIp) throw new Error('客户机或超管配置已变化，请重新选择')
       args = ['set-super-ip', command.ip]
@@ -246,7 +261,8 @@ export async function runCommand(command: Command) {
     } else if (command.type === 'create') {
       const pending = catalog.pending
       if (!pending || catalog.superIp !== pending.ip || pending.ip !== command.pending?.ip || pending.parentId !== command.pending.parentId ||
-          snapshot.clients.some(c => c.ip === pending.ip)) throw new Error('请在超管卸盘后重新确认回写来源')
+          snapshot.clients.some(c => c.ip === pending.ip && (!c.exportName || c.exportName === snapshot.server.exportName)))
+        throw new Error('请在超管卸盘后重新确认回写来源')
       if (typeof command.name !== 'string' || !command.name || /[\\/:*?"<>|\u0000-\u001f]|[. ]$/.test(command.name))
         throw new Error('还原点名称无效')
       args = ['points', 'create', pending.ip, command.name]
@@ -259,4 +275,39 @@ export async function runCommand(command: Command) {
     if (command.type === 'super') return '超管配置已保存，重启服务端后按配置生效'
     return command.type === 'create' ? '已创建还原点' : '已切换当前还原点'
   } finally { managing = false }
+}
+
+type GameRequest = { instance: string; id: string }
+async function gameContext(request: GameRequest) {
+  if (!request || !releaseId(request.id)) throw new Error('游戏 ID 无效')
+  const context = await poll()
+  if (context.snapshot.instance !== request.instance || !context.gameStateId)
+    throw new Error('游戏更新服务未配置或实例已变化')
+  return context
+}
+
+export async function gameState(request: GameRequest) {
+  const { drive, gameStateId } = await gameContext(request)
+  const game = (await centerGames()).find(item => item.id === request.id)
+  if (!game) return {}
+  const base = join(drive + '\\', 'kimage_test', 'game_updates', gameStateId!, game.directory, game.id)
+  const [applied, pending] = await Promise.all([readRecord(join(base, 'version.json')), readRecord(join(base, 'pending.json'))])
+  return { applied: applied?.version, pending: pending?.version }
+}
+
+let updating = false
+export async function gameUpdate(request: GameRequest) {
+  if (updating) throw new Error('已有游戏更新任务正在运行')
+  updating = true
+  try {
+    const { snapshot } = await gameContext(request)
+    const { ip, port } = snapshot.server
+    const { stdout } = await exec(await findServerExe(), ['update', request.id, ip, String(port)], { windowsHide: true, encoding: 'utf8' })
+    const result = /^OK [^ ]+ ([^ ]+) reused_bytes=(\d+) downloaded_bytes=(\d+)$/.exec(stdout.trim())
+    if (!result) throw new Error('游戏更新结果格式无效')
+    return { version: result[1], reused: Number(result[2]), downloaded: Number(result[3]) }
+  } catch (error) {
+    const output = error as { stdout?: string; stderr?: string }
+    throw new Error(output.stdout?.trim() || output.stderr?.trim() || errorMessage(error))
+  } finally { updating = false }
 }
