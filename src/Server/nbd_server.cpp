@@ -1,10 +1,21 @@
+// SDK 19041 的 C++/WinRT 在其他源文件使用旧协程 ABI。
+// 此文件的 Asio 协程句柄仅在本文件内使用，跨层只传普通回调与数据。
+#define _ALLOW_COROUTINE_ABI_MISMATCH
 #include "nbd_server.hpp"
 #include "nbd_queue.hpp"
 #include "disk_port.hpp"
 #include "network_port.hpp"
+#include <boost/asio/co_spawn.hpp>
+#include <boost/asio/executor_work_guard.hpp>
+#include <boost/asio/io_context.hpp>
+#include <boost/asio/post.hpp>
+#include <boost/asio/use_awaitable.hpp>
+#undef _ALLOW_COROUTINE_ABI_MISMATCH
 #include <deque>
+#include <utility>
 
 namespace {
+namespace asio = boost::asio;
 constexpr logging::Module LOG{"Server.NBD"};
 
 void appendOption(Bytes& frame, uint32_t option, uint32_t kind, const Bytes& body = {}) {
@@ -55,24 +66,88 @@ public:
         if (reserved) image->releaseConnection();
     }
 
-    void start() {
+    void start(asio::io_context& handshakeContext) {
         reserved = image->tryReserveConnection();
         if (!reserved) { connection->close(); return; }
         const auto self = shared_from_this();
         connection->onClose([self] { self->disconnected(); });
-        Bytes hello;
-        put(hello, nbd::magic, 8); put(hello, nbd::optionMagic, 8); put(hello, 3, 2);
-        connection->sendAll(std::move(hello), [self] {
-            self->connection->recvExact(4, [self](Bytes flags) {
-                self->clientFlags = static_cast<uint32_t>(number(flags.data(), 4));
-                if (!(self->clientFlags & 1) || (self->clientFlags & ~3u))
-                    throw std::runtime_error("unsupported NBD handshake flags");
-                self->receiveOption();
-            });
+        asio::co_spawn(handshakeContext, exchangeGreeting(), [self](std::exception_ptr error) {
+            if (!error) return;
+            self->connection->post([self, error] { std::rethrow_exception(error); });
         });
     }
 
 private:
+    using HandshakeIoCb = std::function<void(boost::system::error_code, Bytes)>;
+
+    // 在网络线程登记操作，完成后由 Asio 线程恢复协程。
+    template<class Start>
+    asio::awaitable<Bytes> awaitHandshakeIo(Start start) {
+        auto executor = co_await asio::this_coro::executor;
+        auto token = asio::use_awaitable;
+        auto self = shared_from_this();
+        co_return co_await asio::async_initiate<decltype(token), void(boost::system::error_code, Bytes)>(
+            [self, executor, start = std::move(start)](auto handler) {
+                auto continuation = std::make_shared<decltype(handler)>(std::move(handler));
+                HandshakeIoCb complete = [executor, continuation](boost::system::error_code error, Bytes data) {
+                    asio::post(executor, [continuation, error, data = std::move(data)]() mutable {
+                        (*continuation)(error, std::move(data));
+                    });
+                };
+                const bool posted = self->connection->post([self, start, complete]() mutable {
+                    if (self->closed) {
+                        complete(asio::error::operation_aborted, {});
+                        return;
+                    }
+                    self->handshakeIoDone = std::move(complete);
+                    start();
+                });
+                if (!posted) complete(asio::error::operation_aborted, {});
+            }, token);
+    }
+
+    void finishHandshakeIo(boost::system::error_code error, Bytes data = {}) {
+        auto complete = std::exchange(handshakeIoDone, {});
+        if (complete) complete(error, std::move(data));
+    }
+
+    asio::awaitable<Bytes> sendGreeting() {
+        auto self = shared_from_this();
+        return awaitHandshakeIo([self] {
+            Bytes hello;
+            put(hello, nbd::magic, 8);
+            put(hello, nbd::optionMagic, 8);
+            put(hello, 3, 2);
+            self->connection->sendAll(std::move(hello), [self] {
+                self->finishHandshakeIo({});
+            });
+        });
+    }
+
+    asio::awaitable<Bytes> receiveHandshakeFlags() {
+        auto self = shared_from_this();
+        return awaitHandshakeIo([self] {
+            self->connection->recvExact(4, [self](Bytes data) {
+                self->finishHandshakeIo({}, std::move(data));
+            });
+        });
+    }
+
+    asio::awaitable<void> exchangeGreeting() {
+        co_await sendGreeting();
+        const auto flags = co_await receiveHandshakeFlags();
+        const auto negotiatedFlags = static_cast<uint32_t>(number(flags.data(), 4));
+        if (!(negotiatedFlags & 1) || (negotiatedFlags & ~3u))
+            throw std::runtime_error("unsupported NBD handshake flags");
+
+        auto self = shared_from_this();
+        connection->post([self, negotiatedFlags] {
+            if (self->closed) return;
+            self->clientFlags = negotiatedFlags;
+            self->receiveOption();
+        });
+    }
+
     struct Reply {
         Bytes frame;          // 完整的响应头和可选读数据。
         Request request;      // 发送成功后记入此请求的统计。
@@ -333,6 +408,7 @@ private:
 
     void disconnected() {
         closed = true;
+        finishHandshakeIo(asio::error::operation_aborted);
         requests.clear();
         replies.clear();
         summary.finish();
@@ -357,6 +433,7 @@ private:
     unsigned port;                                            // 对端端口，用于关联日志。
     logging::IoSummary summary;                               // 本次挂盘的读写统计。
     std::shared_ptr<VolumeView> view;                         // 当前连接独占的视图。
+    HandshakeIoCb handshakeIoDone;                            // 网络线程持有的当前握手完成回调。
     uint32_t clientFlags = 0;                                 // 握手协商的客户端标志。
     bool reserved = false, closed = false;                    // 连接名额及关闭状态。
     bool receiving = false, inputEnded = false, sending = false; // 请求流与正在发送的回复。
@@ -376,10 +453,19 @@ struct NbdServer::State {
     State(Socket listener, std::shared_ptr<Exports> volumeExports, std::shared_ptr<Exports> gameExports)
         : exports(std::move(volumeExports)), game(std::move(gameExports)) {
         network.start(std::move(listener), [this](std::shared_ptr<NetworkConnection> connection) {
-            std::make_shared<NbdSession>(std::move(connection), exports, game, disk, stats)->start();
+            std::make_shared<NbdSession>(std::move(connection), exports, game, disk, stats)->start(handshakeContext);
         });
+        handshakeThread = std::jthread([this] { handshakeContext.run(); });
     }
-    ~State() { network.stop(); }
+    ~State() {
+        network.stop();
+        handshakeWork.reset();
+        handshakeThread.join();
+    }
+
+    asio::io_context handshakeContext; // 执行握手协程，网络 I/O 仍由 NetworkPort 驱动。
+    asio::executor_work_guard<asio::io_context::executor_type> handshakeWork{asio::make_work_guard(handshakeContext)};
+    std::jthread handshakeThread;      // 网络端口停止后，排空握手的完成通知。
     const std::shared_ptr<Exports> exports; // 接受挂盘请求并提供共享缓存占用。
     const std::shared_ptr<Exports> game; // 游戏盘导出。
     ServerStats stats;   // 最后析构，覆盖所有断线回调。

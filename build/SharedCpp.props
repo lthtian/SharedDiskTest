@@ -24,4 +24,7 @@
       <AdditionalDependencies>ws2_32.lib;%(AdditionalDependencies)</AdditionalDependencies>
     </Link>
   </ItemDefinitionGroup>
+  <PropertyGroup Condition="'$(MSBuildProjectName)'=='Server' Or '$(MSBuildProjectName)'=='IoTests'">
+    <BoostRoot Condition="'$(BoostRoot)'==''">D:\Boost\boost_1_92_0\boost_1_92_0</BoostRoot>
+  </PropertyGroup>
 </Project>

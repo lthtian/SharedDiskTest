@@ -58,7 +58,10 @@
     <ClCompile Include="disk_port_test.cpp" />
     <ClCompile Include="nbd_queue_test.cpp" />
     <ClCompile Include="driver_opcode_test.cpp" />
-    <ClCompile Include="..\src\Server\nbd_server.cpp" />
+    <ClCompile Include="..\src\Server\nbd_server.cpp">
+      <LanguageStandard>stdcpp20</LanguageStandard>
+      <AdditionalIncludeDirectories>$(BoostRoot);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
     <ClCompile Include="..\src\Server\server_stats.cpp" />
     <ClCompile Include="..\src\Server\network_port.cpp" />
     <ClCompile Include="..\src\Server\disk_port.cpp" />

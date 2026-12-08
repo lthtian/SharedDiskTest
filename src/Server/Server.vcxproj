@@ -46,7 +46,10 @@
     <ClInclude Include="restore_catalog.hpp" />
     <ClInclude Include="restore_ranges.hpp" />
     <ClInclude Include="restore_view.hpp" />
-    <ClCompile Include="nbd_server.cpp" />
+    <ClCompile Include="nbd_server.cpp">
+      <LanguageStandard>stdcpp20</LanguageStandard>
+      <AdditionalIncludeDirectories>$(BoostRoot);%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+    </ClCompile>
     <ClCompile Include="server_stats.cpp" />
     <ClInclude Include="server_stats.hpp" />
     <ClInclude Include="..\Common\client_report.hpp" />

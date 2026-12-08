@@ -707,6 +707,22 @@ TEST_F(VolumeTest, FragmentedWritesLetOtherClientsProgressAndDiscardIncompletePa
     expectIndex(writeback(firstIp, ".rpi"), {});
 }
 
+TEST_F(VolumeTest, ClosesConnectionAfterPartialHandshakeFlags) {
+    auto client = connectSocket();
+    uint8_t greeting[18];
+    client.read(greeting, sizeof(greeting));
+    ASSERT_EQ(number(greeting, 8), nbd::magic);
+
+    sendBytes(client, Bytes{0, 0});
+    ASSERT_EQ(shutdown(client.fd, SD_SEND), 0);
+
+    char byte;
+    EXPECT_EQ(recv(client.fd, &byte, 1, 0), 0);
+    auto disk = connectFrom();
+    EXPECT_EQ(readDisk(disk, prefix, sector),
+              Bytes(baseContents().begin(), baseContents().begin() + sector));
+}
+
 TEST_F(VolumeTest, DrainsAcceptedReadWhenClientClosesOnlyItsSendSide) {
     auto client = connectPipeline();
     gate().hold();
