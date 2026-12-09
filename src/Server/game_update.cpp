@@ -60,6 +60,28 @@ bool matches(const fs::path& path, const FileEntry& file, HANDLE stop) {
     return true;
 }
 
+void downloadBlocks(CenterConnection& center, const std::string& app, const std::string& version,
+                    const FileEntry& file, size_t first, size_t count, std::ofstream& output,
+                    HANDLE stop, uint64_t& downloaded) {
+    checkStop(stop);
+    const auto expected = blockRangeSize(file, first, count);
+    const auto index = std::to_string(first);
+    const auto payload = count == 1
+        ? center.request({"block", app, version, file.path, index}, expected)
+        : center.request({"blocks", app, version, file.path, index, std::to_string(count)}, expected);
+    if (payload.size() != expected) throw std::runtime_error("downloaded block range has incorrect length");
+    for (size_t i = 0; i < count; ++i) {
+        const auto offset = i * blockSize;
+        const auto length = std::min(blockSize, payload.size() - offset);
+        if (md5(payload.data() + offset, length) != file.hashes[first + i])
+            throw std::runtime_error("downloaded block failed verification: " + file.path +
+                                     " block=" + std::to_string(first + i));
+    }
+    output.write(payload.data(), payload.size());
+    if (!output) throw std::runtime_error("write staged game file");
+    downloaded += payload.size();
+}
+
 void assemble(CenterConnection& center, const std::string& app, const std::string& version,
               const FileEntry& file, const fs::path& local, const fs::path& staged,
               HANDLE stop, uint64_t& reused, uint64_t& downloaded) {
@@ -68,22 +90,26 @@ void assemble(CenterConnection& center, const std::string& app, const std::strin
     std::ofstream output(staged, std::ios::binary | std::ios::trunc);
     if (!output) throw std::runtime_error("open staged game file");
     std::array<char, blockSize> data{};
+    size_t missing = 0;
+    const auto flushMissing = [&](size_t next) {
+        if (missing == 0) return;
+        downloadBlocks(center, app, version, file, next - missing, missing, output, stop, downloaded);
+        missing = 0;
+    };
     for (size_t i = 0; i < file.hashes.size(); ++i) {
         checkStop(stop);
         const auto offset = static_cast<uint64_t>(i) * blockSize;
         const auto bytes = static_cast<size_t>(std::min<uint64_t>(blockSize, file.size - offset));
         if (input.read(data.data(), bytes) && md5(data.data(), bytes) == file.hashes[i]) {
+            flushMissing(i);
             output.write(data.data(), bytes);
+            if (!output) throw std::runtime_error("write staged game file");
             reused += bytes;
-        } else {
-            const auto block = center.request({"block", app, version, file.path, std::to_string(i)}, blockSize);
-            if (block.size() != bytes || md5(block.data(), bytes) != file.hashes[i])
-                throw std::runtime_error("downloaded block failed verification");
-            output.write(block.data(), bytes);
-            downloaded += bytes;
+        } else if (++missing == maxBatchBlocks) {
+            flushMissing(i + 1);
         }
-        if (!output) throw std::runtime_error("write staged game file");
     }
+    flushMissing(file.hashes.size());
     output.close();
     if (!output || !matches(staged, file, stop)) throw std::runtime_error("staged game file failed verification");
 }

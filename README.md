@@ -55,6 +55,8 @@ mini-client.exe map 192.168.234.1 11809 image game
 
 ## 游戏盘文件更新
 
+服务端将同一文件的连续缺块合并请求，每次最多 32 块（1 MiB），收到后仍按 32 KiB 逐块校验。启用批量更新时同时使用新版 Center 和 Server。
+
 中心的软件源目录为 `D:\ksource_test`，发布库单独存放在 `D:\ksource_test_published`。首次发布某个软件时，输入必须是源目录下的直接子目录，中心将它的名称登记为游戏卷上的目标目录。后续版本可以从其他解压目录发布，并沿用已登记的目标。先构建解决方案中的 Center 和 Server 项目。
 
 ```powershell
